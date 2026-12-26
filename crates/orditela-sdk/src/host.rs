@@ -168,7 +168,7 @@ impl CapabilityBroker {
         self.next_slot = self.next_slot.saturating_add(1);
         let slot = self.next_slot;
         let generation = 1;
-        let canonical_root = writable_root.map(|p| fs::canonicalize(&p).unwrap_or(p));
+        let canonical_root = writable_root.map(|p| canonicalize_clean_or_self(&p));
         self.slots.insert(
             slot,
             SlotRecord {
@@ -204,14 +204,14 @@ impl CapabilityBroker {
             .and_then(|rec| rec.writable_root.clone());
         let resolved_root = match (parent_root, writable_root) {
             (Some(p_root), Some(child_root)) => {
-                let c_canon = fs::canonicalize(&child_root).unwrap_or(child_root);
+                let c_canon = canonicalize_clean_or_self(&child_root);
                 if !c_canon.starts_with(&p_root) {
                     return Err(HostError::CapabilityWidening);
                 }
                 Some(c_canon)
             }
             (Some(p_root), None) => Some(p_root),
-            (None, Some(child_root)) => Some(fs::canonicalize(&child_root).unwrap_or(child_root)),
+            (None, Some(child_root)) => Some(canonicalize_clean_or_self(&child_root)),
             (None, None) => None,
         };
         self.next_slot = self.next_slot.saturating_add(1);
@@ -1009,6 +1009,42 @@ pub(crate) fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+pub(crate) fn hide_console_window(command: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console_window(_command: &mut Command) {}
+
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
+pub(crate) fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(strip_verbatim_prefix)
+}
+
+pub(crate) fn canonicalize_clean_or_self(path: &Path) -> PathBuf {
+    canonicalize_clean(path).unwrap_or_else(|_| strip_verbatim_prefix(path.to_path_buf()))
+}
+
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -1016,7 +1052,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    dir.canonicalize()
+    canonicalize_clean(dir)
 }
 
 const KERNEL_SCHEMA: &str = "
@@ -1094,12 +1130,18 @@ impl LocalKernel {
         let home = ensure_private_dir(home.as_ref())?;
         fs::create_dir_all(home.join("logs"))?;
         let db_path = home.join("kernel.sqlite");
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let open_flags = {
+            let base = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+            #[cfg(unix)]
+            {
+                base | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            }
+            #[cfg(not(unix))]
+            {
+                base
+            }
+        };
+        let conn = Connection::open_with_flags(&db_path, open_flags)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1396,8 +1438,7 @@ impl LocalKernel {
                 "capability restricts writes to a root; unrestricted boundary refused",
             )),
             WriteBoundary::ConfinedRoot { writable_root, .. } => {
-                let target =
-                    fs::canonicalize(writable_root).unwrap_or_else(|_| writable_root.clone());
+                let target = canonicalize_clean_or_self(writable_root);
                 if !target.starts_with(cap_root) {
                     return Err(HostError::PermissionDenied(
                         "requested writable_root escapes capability boundary",
@@ -1406,8 +1447,7 @@ impl LocalKernel {
                 Ok(())
             }
             WriteBoundary::CowSnapshot { workspace_root, .. } => {
-                let target =
-                    fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.clone());
+                let target = canonicalize_clean_or_self(workspace_root);
                 if !target.starts_with(cap_root) {
                     return Err(HostError::PermissionDenied(
                         "requested workspace_root escapes capability boundary",
@@ -2281,7 +2321,53 @@ pub(crate) fn clone_cow_tree(src: &Path, dst: &Path) -> io::Result<()> {
             clone_cow_tree(&entry.path(), &dst.join(&name))?;
         } else if file_type.is_symlink() {
             let link_target = fs::read_link(entry.path())?;
-            std::os::unix::fs::symlink(link_target, dst.join(&name))?;
+            let link_dst = dst.join(&name);
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(link_target, link_dst)?;
+            }
+            #[cfg(windows)]
+            {
+                let src_path = entry.path();
+                let resolved = if link_target.is_absolute() {
+                    link_target.clone()
+                } else {
+                    src_path.parent().unwrap_or(src).join(&link_target)
+                };
+                let is_dir = resolved.is_dir();
+                let sym_res = if is_dir {
+                    std::os::windows::fs::symlink_dir(&link_target, &link_dst)
+                } else {
+                    std::os::windows::fs::symlink_file(&link_target, &link_dst)
+                };
+                if let Err(err) = sym_res {
+                    if err.raw_os_error() == Some(1314) {
+                        if is_dir {
+                            if !link_dst.starts_with(&resolved) {
+                                clone_cow_tree(&resolved, &link_dst)?;
+                            } else {
+                                return Err(err);
+                            }
+                        } else if resolved.is_file() {
+                            if fs::hard_link(&resolved, &link_dst).is_err() {
+                                fs::copy(&resolved, &link_dst)?;
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (link_target, link_dst);
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "symlinks are not supported on this platform",
+                ));
+            }
         } else {
             let target = dst.join(&name);
             if orditela_sandbox::clone_file(&entry.path(), &target).is_err() {
@@ -2341,6 +2427,7 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
         };
 
     let mut command = Command::new(&spec.program);
+    hide_console_window(&mut command);
     command.args(&spec.args);
 
     if let Some(cwd) = &spec.cwd {

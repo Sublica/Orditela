@@ -8,7 +8,7 @@
 use std::io;
 use std::path::Path;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::{HostMemoryPressure, HostMemoryStatus, Refusal};
 
 /// Clone a single regular file from `src` to `dst` using the OS native
@@ -149,6 +149,72 @@ pub(crate) fn darwin_host_memory_status() -> Result<HostMemoryStatus, Refusal> {
 
     Ok(HostMemoryStatus {
         physical_total_bytes,
+        swap_used_bytes,
+        pressure,
+    })
+}
+
+/// Query Windows host physical memory, pagefile usage, and memory load directly
+/// in-process via Win32 `GlobalMemoryStatusEx` — zero subprocess spawns and
+/// zero extra crate dependencies.
+#[cfg(windows)]
+pub(crate) fn windows_host_memory_status() -> Result<HostMemoryStatus, Refusal> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is valid, writable storage with `dw_length` set to the
+    // exact byte size of `MEMORYSTATUSEX`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 || status.ull_total_phys == 0 {
+        return Err(Refusal::Unavailable);
+    }
+
+    let phys_used = status.ull_total_phys.saturating_sub(status.ull_avail_phys);
+    let commit_used = status
+        .ull_total_page_file
+        .saturating_sub(status.ull_avail_page_file);
+    let swap_used_bytes = commit_used.saturating_sub(phys_used);
+    let avail_pct = status
+        .ull_avail_phys
+        .saturating_mul(100)
+        .checked_div(status.ull_total_phys)
+        .unwrap_or(100);
+    let pressure = if status.dw_memory_load >= 95 || avail_pct <= 5 {
+        HostMemoryPressure::Critical
+    } else if status.dw_memory_load >= 80 || avail_pct <= 20 {
+        HostMemoryPressure::Elevated
+    } else {
+        HostMemoryPressure::Normal
+    };
+
+    Ok(HostMemoryStatus {
+        physical_total_bytes: status.ull_total_phys,
         swap_used_bytes,
         pressure,
     })

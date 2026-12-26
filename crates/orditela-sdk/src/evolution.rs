@@ -41,7 +41,7 @@ pub fn named_evolution_gates(name: &str) -> Option<Vec<GateCommandSpec>> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod runner {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File};
@@ -62,7 +62,8 @@ mod runner {
     };
     use crate::host::{
         CapId, EnvPolicy, HostError, LocalKernel, SupervisionEvent, SupervisionEventKind, TaskSpec,
-        TaskState, WriteBoundary, now_unix_ms, rights, spawn_supervised_process_with_extra_roots,
+        TaskState, WriteBoundary, canonicalize_clean, canonicalize_clean_or_self,
+        hide_console_window, now_unix_ms, rights, spawn_supervised_process_with_extra_roots,
     };
     use crate::layerfs::{GcPolicy, LayerStore, STREAM_CHUNK_BYTES, is_excluded_dir_name};
 
@@ -263,8 +264,7 @@ mod runner {
         let Some(cap_root) = cap.writable_root() else {
             return Ok(());
         };
-        let target =
-            fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let target = canonicalize_clean_or_self(workspace_root);
         if !target.starts_with(cap_root) {
             return Err(HostError::PermissionDenied(
                 "evolution workspace_root escapes capability boundary",
@@ -311,7 +311,7 @@ mod runner {
             .map_err(|e| HostError::InvalidInput(e.to_string()))?;
         let branch_tier = req.policy.branches.classify(&normalized_branch);
 
-        let workspace_root = fs::canonicalize(&req.workspace_root).map_err(|e| {
+        let workspace_root = canonicalize_clean(&req.workspace_root).map_err(|e| {
             HostError::InvalidInput(format!(
                 "workspace_root '{}' is not accessible: {e}",
                 req.workspace_root.display()
@@ -659,7 +659,7 @@ mod runner {
                 allow_network,
                 allow_children,
             } => {
-                let canon_root = fs::canonicalize(writable_root).map_err(|e| {
+                let canon_root = canonicalize_clean(writable_root).map_err(|e| {
                     HostError::InvalidInput(format!(
                         "confined writable_root '{}' is not accessible: {e}",
                         writable_root.display()
@@ -720,7 +720,10 @@ mod runner {
         let resolved_env = match (env_policy, &prepared.tmp_dir, &prepared.target_dir) {
             (EnvPolicy::Inherit, Some(tmp), Some(target)) => {
                 let mut overrides = BTreeMap::new();
-                overrides.insert("TMPDIR".to_owned(), tmp.to_string_lossy().into_owned());
+                let tmp_str = tmp.to_string_lossy().into_owned();
+                overrides.insert("TMPDIR".to_owned(), tmp_str.clone());
+                overrides.insert("TEMP".to_owned(), tmp_str.clone());
+                overrides.insert("TMP".to_owned(), tmp_str);
                 overrides.insert(
                     "CARGO_TARGET_DIR".to_owned(),
                     target.to_string_lossy().into_owned(),
@@ -729,9 +732,14 @@ mod runner {
             }
             (EnvPolicy::InheritWithOverrides(existing), Some(tmp), Some(target)) => {
                 let mut merged = existing.clone();
+                let tmp_str = tmp.to_string_lossy().into_owned();
                 merged
                     .entry("TMPDIR".to_owned())
-                    .or_insert_with(|| tmp.to_string_lossy().into_owned());
+                    .or_insert_with(|| tmp_str.clone());
+                merged
+                    .entry("TEMP".to_owned())
+                    .or_insert_with(|| tmp_str.clone());
+                merged.entry("TMP".to_owned()).or_insert(tmp_str);
                 merged
                     .entry("CARGO_TARGET_DIR".to_owned())
                     .or_insert_with(|| target.to_string_lossy().into_owned());
@@ -809,10 +817,15 @@ mod runner {
         }
     }
 
+    fn git_command(dir: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        hide_console_window(&mut cmd);
+        cmd.arg("-C").arg(dir);
+        cmd
+    }
+
     fn is_git_work_tree(dir: &Path) -> bool {
-        Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        git_command(dir)
             .args(["rev-parse", "--is-inside-work-tree"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -836,9 +849,7 @@ mod runner {
             }
         }
         if is_git_work_tree(workspace_root) {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(workspace_root)
+            let output = git_command(workspace_root)
                 .args(["status", "--porcelain=v1", "-z", "-uall"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -970,9 +981,7 @@ mod runner {
     }
 
     fn git_stdout_optional(dir: &Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let output = git_command(dir)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -986,9 +995,7 @@ mod runner {
     }
 
     fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, HostError> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let output = git_command(dir)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1027,9 +1034,7 @@ mod runner {
         }
 
         // Only commit if something is staged; otherwise return current HEAD OID.
-        let staged_clean = Command::new("git")
-            .arg("-C")
-            .arg(workspace_root)
+        let staged_clean = git_command(workspace_root)
             .args(["diff", "--cached", "--quiet"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1044,11 +1049,11 @@ mod runner {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use runner::{
     EvolutionIsolation, EvolutionPromoteRequest, EvolutionRequest, compute_candidate_sha256,
     discover_changed_paths,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use runner::{KernelSink, run_evolution_pipeline};

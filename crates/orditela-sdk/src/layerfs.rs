@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::host::{HostError, ensure_private_dir, now_unix_ms};
+use crate::host::{
+    HostError, canonicalize_clean, canonicalize_clean_or_self, ensure_private_dir, now_unix_ms,
+};
 
 /// Fixed streaming I/O chunk size (64 KiB) guaranteeing `O(1)` heap memory
 /// during CAS ingestion and workspace hashing.
@@ -71,7 +74,7 @@ pub fn hash_file_streaming(path: &Path) -> io::Result<(String, u64)> {
 
 /// Stable workspace cache key derived from the canonical `source_root` path.
 pub fn workspace_key_for(source_root: &Path) -> String {
-    let canonical = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+    let canonical = canonicalize_clean_or_self(source_root);
     let digest = format!(
         "{:x}",
         Sha256::digest(canonical.to_string_lossy().as_bytes())
@@ -245,13 +248,22 @@ impl LayerStore {
         fs::create_dir_all(&build_cache_root)?;
 
         let db_path = layers_dir.join("index.sqlite");
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        let open_flags = {
+            let base = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+            #[cfg(unix)]
+            {
+                base | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            }
+            #[cfg(not(unix))]
+            {
+                base
+            }
+        };
+        let conn = Connection::open_with_flags(&db_path, open_flags)?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        }
         conn.busy_timeout(Duration::from_millis(5000))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -287,7 +299,7 @@ impl LayerStore {
     pub fn shared_build_cache_dir_for_key(&self, workspace_key: &str) -> io::Result<PathBuf> {
         let target = self.build_cache_root.join(workspace_key).join("target");
         fs::create_dir_all(&target)?;
-        fs::canonicalize(&target)
+        canonicalize_clean(&target)
     }
 
     /// Path to a deduplicated read-only CAS object by lowercase SHA-256 hex digest.
@@ -368,9 +380,12 @@ impl LayerStore {
         if let Some(parent) = blob_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Do NOT set `FILE_ATTRIBUTE_READONLY` (via `0o444`) on Windows NTFS:
+        // read-only bits block atomic replacement / GC removal with ACCESS_DENIED.
+        #[cfg(unix)]
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
         if let Err(err) = fs::rename(&tmp_path, &blob_path) {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = remove_file_force(&tmp_path);
             if !blob_path.is_file() {
                 return Err(err);
             }
@@ -386,7 +401,7 @@ impl LayerStore {
         source_root: &Path,
         message: &str,
     ) -> Result<LayerCommit, HostError> {
-        let canon = fs::canonicalize(source_root)?;
+        let canon = canonicalize_clean(source_root)?;
         if !canon.is_dir() {
             return Err(HostError::InvalidInput(format!(
                 "source_root '{}' is not a directory",
@@ -421,7 +436,7 @@ impl LayerStore {
         source_root: &Path,
         branch: Option<&str>,
     ) -> Result<WorkspaceOverlay, HostError> {
-        let canon_src = fs::canonicalize(source_root)?;
+        let canon_src = canonicalize_clean(source_root)?;
         let base_commit = self.ingest_base(&canon_src, "base snapshot")?;
 
         if let Some(branch_name) = branch {
@@ -522,7 +537,7 @@ impl LayerStore {
         for rel in &current_paths {
             if !target_entries.contains_key(rel) {
                 let full = work_dir.join(rel);
-                let _ = fs::remove_file(&full);
+                let _ = remove_file_force(&full);
                 prune_empty_parents(&work_dir, full.parent());
             }
         }
@@ -556,7 +571,7 @@ impl LayerStore {
             };
             if needs_restore {
                 if fs::symlink_metadata(&dst).is_ok() {
-                    let _ = fs::remove_file(&dst);
+                    let _ = remove_file_force(&dst);
                 }
                 self.materialize_entry(&work_dir, entry)?;
             }
@@ -619,7 +634,7 @@ impl LayerStore {
         };
         if ttl.is_zero() {
             if overlay_root.exists() {
-                let _ = fs::remove_dir_all(&overlay_root);
+                let _ = remove_dir_all_force(&overlay_root);
             }
             self.conn.execute(
                 "UPDATE workspaces SET state='gc_collected', finished_at_ms=?2, retain_until_ms=?2
@@ -667,7 +682,7 @@ impl LayerStore {
                 continue;
             }
             let path = PathBuf::from(&overlay_str);
-            if path.exists() && fs::remove_dir_all(&path).is_ok() {
+            if path.exists() && remove_dir_all_force(&path).is_ok() {
                 removed += 1;
             }
             if state != "gc_collected" {
@@ -689,9 +704,9 @@ impl LayerStore {
                 }
                 let path = entry.path();
                 let res = if path.is_dir() {
-                    fs::remove_dir_all(&path)
+                    remove_dir_all_force(&path)
                 } else {
-                    fs::remove_file(&path)
+                    remove_file_force(&path)
                 };
                 if res.is_ok() {
                     removed += 1;
@@ -887,7 +902,14 @@ impl LayerStore {
                     },
                 );
             } else if meta.is_file() {
+                #[cfg(unix)]
                 let mode = meta.mode() & 0o777;
+                #[cfg(not(unix))]
+                let mode = if meta.permissions().readonly() {
+                    0o444
+                } else {
+                    0o644
+                };
                 let size = meta.len();
                 let mtime_ns = mtime_nanos(&meta);
                 // Fast path: unchanged `(size, mtime_ns, mode)` with an intact
@@ -1002,7 +1024,7 @@ impl LayerStore {
     ) -> Result<WorkspaceOverlay, HostError> {
         let overlay_root = self.cow_root.join(workspace_id);
         if overlay_root.exists() {
-            let _ = fs::remove_dir_all(&overlay_root);
+            let _ = remove_dir_all_force(&overlay_root);
         }
         let work_dir = overlay_root.join("workspace");
         let tmp_dir = overlay_root.join("tmp");
@@ -1024,9 +1046,9 @@ impl LayerStore {
             }
         }
 
-        let canon_overlay = fs::canonicalize(&overlay_root)?;
-        let canon_work = fs::canonicalize(&work_dir)?;
-        let canon_tmp = fs::canonicalize(&tmp_dir)?;
+        let canon_overlay = canonicalize_clean(&overlay_root)?;
+        let canon_work = canonicalize_clean(&work_dir)?;
+        let canon_tmp = canonicalize_clean(&tmp_dir)?;
         let build_cache_dir = self.shared_build_cache_dir_for_key(workspace_key)?;
 
         let now = now_unix_ms() as i64;
@@ -1073,15 +1095,63 @@ impl LayerStore {
         }
         match entry.kind {
             LayerEntryKind::Symlink => {
-                std::os::unix::fs::symlink(&entry.digest, &dst)?;
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&entry.digest, &dst)?;
+                }
+                #[cfg(windows)]
+                {
+                    let target = Path::new(&entry.digest);
+                    let resolved = if target.is_absolute() {
+                        target.to_path_buf()
+                    } else {
+                        dst.parent().unwrap_or(work_dir).join(target)
+                    };
+                    let is_dir = resolved.is_dir();
+                    let sym_res = if is_dir {
+                        std::os::windows::fs::symlink_dir(target, &dst)
+                    } else {
+                        std::os::windows::fs::symlink_file(target, &dst)
+                    };
+                    if let Err(err) = sym_res {
+                        if err.raw_os_error() == Some(1314) {
+                            if is_dir {
+                                if !dst.starts_with(&resolved) {
+                                    copy_small_tree(&resolved, &dst)?;
+                                } else {
+                                    return Err(err);
+                                }
+                            } else if resolved.is_file() {
+                                if fs::hard_link(&resolved, &dst).is_err() {
+                                    stream_copy_file(&resolved, &dst)?;
+                                }
+                            } else {
+                                return Err(err);
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = dst;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "symlinks are not supported on this platform",
+                    ));
+                }
             }
             LayerEntryKind::File => {
                 let blob = self.cas_blob_path(&entry.digest);
                 if orditela_sandbox::clone_file(&blob, &dst).is_err() {
                     stream_copy_file(&blob, &dst)?;
                 }
-                let mode = if entry.mode == 0 { 0o644 } else { entry.mode };
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+                #[cfg(unix)]
+                {
+                    let mode = if entry.mode == 0 { 0o644 } else { entry.mode };
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+                }
             }
         }
         Ok(())
@@ -1111,7 +1181,7 @@ fn stream_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// source repository's object store so `.git/objects` is never copied.
 fn mirror_lightweight_git_dir(src_git: &Path, dst_git: &Path) -> io::Result<()> {
     fs::create_dir_all(dst_git.join("objects").join("info"))?;
-    let src_objects = fs::canonicalize(src_git.join("objects"))?;
+    let src_objects = canonicalize_clean(src_git.join("objects").as_path())?;
     fs::write(
         dst_git.join("objects").join("info").join("alternates"),
         format!("{}\n", src_objects.display()),
@@ -1185,10 +1255,69 @@ fn prune_empty_parents(root: &Path, mut cursor: Option<&Path>) {
     }
 }
 
+fn remove_file_force(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.permissions().readonly()
+        {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    fs::remove_file(path)
+}
+
+fn remove_dir_all_force(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fn clear_readonly_tree(dir: &Path) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.permissions().readonly() {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&p, perms);
+                }
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    clear_readonly_tree(&p);
+                }
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.permissions().readonly()
+        {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+        clear_readonly_tree(path);
+    }
+    fs::remove_dir_all(path)
+}
+
 fn mtime_nanos(meta: &fs::Metadata) -> i64 {
-    meta.mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec())
+    #[cfg(unix)]
+    {
+        meta.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+            .unwrap_or(0)
+    }
 }
 
 fn manifests_equal(a: &BTreeMap<String, LayerEntry>, b: &BTreeMap<String, LayerEntry>) -> bool {
