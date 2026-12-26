@@ -95,6 +95,8 @@ mod pipe {
 const USAGE: &str = "\
 orditela-shim: detached execution daemon with durable reattach
 
+  orditela-shim serve [--home DIR] [--idle-timeout-ms MS]
+      run the persistent local JSON-RPC 2.0 daemon over $ORDITELA_HOME/shim.sock
   orditela-shim run --dir DIR [--id ID] [--domain NAME] [--events N]
       serve one domain: bind DIR/ID.sock, append events.wal, register ID.desc
   orditela-shim host-sim --dir DIR --shim BIN [--domain NAME] [--events N]
@@ -535,6 +537,27 @@ fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("serve") => {
+            #[cfg(unix)]
+            {
+                let home = arg(&args, "--home")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(orditela_sdk::ipc::default_home);
+                let idle_ms = arg(&args, "--idle-timeout-ms")
+                    .map(|v| v.parse::<u64>())
+                    .transpose()?
+                    .unwrap_or(300_000);
+                orditela_sdk::ipc::LocalShimServer::serve_blocking(
+                    home,
+                    Duration::from_millis(idle_ms),
+                )?;
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                Err("orditela-shim serve requires Unix domain sockets".into())
+            }
+        }
         Some("run") => {
             let dir = PathBuf::from(arg(&args, "--dir").ok_or("--dir required")?);
             let id = arg(&args, "--id").unwrap_or("shim");

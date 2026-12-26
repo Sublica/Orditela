@@ -166,8 +166,13 @@ fn validate_store(connection: &Connection) -> io::Result<()> {
 }
 
 pub(super) fn initialize_store(db: &Path) -> io::Result<()> {
+    let raw_dir = db.parent().ok_or_else(|| error("missing_state_dir"))?;
+    let name = db
+        .file_name()
+        .ok_or_else(|| error("invalid_claim_database"))?;
+    let dir = raw_dir.canonicalize()?;
+    let db = dir.join(name);
     let existed_at_entry = db.try_exists()?;
-    let dir = db.parent().ok_or_else(|| error("missing_state_dir"))?;
     // A sidecar without its main database is evidence from another store
     // generation, never reusable noise. Refuse to pair it with a fresh DB.
     for suffix in ["sqlite-wal", "sqlite-shm"] {
@@ -221,7 +226,7 @@ pub(super) fn initialize_store(db: &Path) -> io::Result<()> {
             sql(transaction.commit(), "schema_rejected")?;
         }
         drop(connection);
-        match fs::hard_link(&tmp, db) {
+        match fs::hard_link(&tmp, &db) {
             Ok(()) => Ok(()),
             Err(err)
                 if err.kind() == io::ErrorKind::AlreadyExists

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 orditela-core = { path = "../orditela-core" }
 orditela-sandbox = { path = "../orditela-sandbox" }
+orditela-sdk = { path = "../orditela-sdk" }
 orditela-shell = { path = "../orditela-shell" }
 
 [dev-dependencies]

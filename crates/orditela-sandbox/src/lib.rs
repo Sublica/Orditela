@@ -341,17 +341,14 @@ impl Seatbelt {
 
 fn detect_darwin_guard() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("orditela-darwin-guard");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-        // Cargo integration-test executables live in target/<profile>/deps
-        // while helper binaries live one directory above them.
-        if let Some(parent) = exe.parent().and_then(|deps| deps.parent()) {
-            let sibling = parent.join("orditela-darwin-guard");
-            if sibling.is_file() {
-                return Some(sibling);
+        let mut cursor = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cursor else { break };
+            let candidate = dir.join("orditela-darwin-guard");
+            if candidate.is_file() {
+                return Some(candidate);
             }
+            cursor = dir.parent();
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -450,8 +447,22 @@ impl Adapter for Seatbelt {
         } else {
             seatbelt
         };
+        if let Some(dir) = command.get_current_dir() {
+            confined.current_dir(dir);
+        }
         if spec.scrub_env {
             confined.env_clear();
+        } else {
+            for (key, value) in command.get_envs() {
+                match value {
+                    Some(val) => {
+                        confined.env(key, val);
+                    }
+                    None => {
+                        confined.env_remove(key);
+                    }
+                }
+            }
         }
         for (key, value) in domain.env() {
             confined.env(key, value);
@@ -553,6 +564,16 @@ pub fn place<A: Adapter>(
     if let Some(dir) = command.get_current_dir() {
         target.current_dir(dir);
     }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(val) => {
+                target.env(key, val);
+            }
+            None => {
+                target.env_remove(key);
+            }
+        }
+    }
     let mut confined = adapter.wrap(spec, domain, &target);
     confined.stdout(Stdio::piped()).stderr(Stdio::piped());
     confined.spawn().map_err(|_| Refusal::Spawn).map(|child| {
@@ -641,6 +662,13 @@ impl Confined {
     /// Terminate the complete process tree as a resource-governance action.
     pub fn evict_process_tree(&self) -> Result<(), ResourceUpdateError> {
         self.apply_memory_pressure_action(MemoryTreePressureAction::EvictTree)
+    }
+
+    /// Terminate the confined child (and its resource-guarded process tree if
+    /// present).
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        let _ = self.evict_process_tree();
+        self.child.kill()
     }
 
     /// Poll whether the confined process has exited without reaping it twice.
