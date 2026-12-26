@@ -218,6 +218,27 @@ fn json_admission_rejects_unknown_operation_fields() {
 }
 
 #[test]
+fn json_admission_rejects_unknown_const_value_fields() {
+    let source = r#"{"version":1,"inputs":{},"nodes":{"constant":{"op":"const","value":{"type":"text","value":"abc","extra":true}}},"outputs":{"out":"constant"}}"#;
+    let error = load_json(source, Budget::build_class()).unwrap_err();
+    assert_eq!(first_code(error), DiagnosticCode::InvalidIr);
+}
+
+#[test]
+fn json_admission_rejects_unknown_nested_const_value_fields() {
+    for value in [
+        r#"{"type":"list","value":[{"type":"int","value":1,"extra":true}]}"#,
+        r#"{"type":"record","value":{"nested":{"type":"bool","value":true,"extra":true}}}"#,
+    ] {
+        let source = format!(
+            r#"{{"version":1,"inputs":{{}},"nodes":{{"constant":{{"op":"const","value":{value}}}}},"outputs":{{"out":"constant"}}}}"#
+        );
+        let error = load_json(&source, Budget::build_class()).unwrap_err();
+        assert_eq!(first_code(error), DiagnosticCode::InvalidIr);
+    }
+}
+
+#[test]
 fn malformed_json_is_structured_admission_refusal() {
     let error = load_json("{not-json", Budget::build_class()).unwrap_err();
     assert_eq!(first_code(error), DiagnosticCode::InvalidIr);
