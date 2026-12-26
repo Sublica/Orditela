@@ -178,8 +178,27 @@ impl Domain {
     }
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
 fn canonicalize_writable_dir(root: &Path) -> Result<PathBuf, Refusal> {
-    let canonical = std::fs::canonicalize(root).map_err(|_| Refusal::Domain)?;
+    let canonical =
+        strip_verbatim_prefix(std::fs::canonicalize(root).map_err(|_| Refusal::Domain)?);
     if !canonical.is_dir() {
         return Err(Refusal::Domain);
     }

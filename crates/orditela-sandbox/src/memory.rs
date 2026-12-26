@@ -771,9 +771,11 @@ impl MemoryControl {
                 owner_pid,
                 no_children,
             } => {
+                use std::os::windows::process::CommandExt as _;
                 let args = windows_job_control_args(*owner_pid, limits, *no_children)
                     .map_err(ResourceUpdateError::Invalid)?;
                 let output = std::process::Command::new(winbox)
+                    .creation_flags(0x0800_0000)
                     .args(args)
                     .stdin(std::process::Stdio::null())
                     .output()
@@ -855,7 +857,9 @@ impl MemoryControl {
             MemoryControlKind::Windows {
                 winbox, owner_pid, ..
             } => {
+                use std::os::windows::process::CommandExt as _;
                 let output = std::process::Command::new(winbox)
+                    .creation_flags(0x0800_0000)
                     .args(windows_job_query_args(*owner_pid))
                     .stdin(std::process::Stdio::null())
                     .output()
@@ -924,7 +928,9 @@ impl MemoryControl {
                 MemoryTreePressureAction::Resume => Ok(()),
                 MemoryTreePressureAction::YieldForMemory => Err(ResourceUpdateError::Unsupported),
                 MemoryTreePressureAction::EvictTree => {
+                    use std::os::windows::process::CommandExt as _;
                     let output = std::process::Command::new(winbox)
+                        .creation_flags(0x0800_0000)
                         .args(windows_job_terminate_args(*owner_pid))
                         .stdin(std::process::Stdio::null())
                         .output()
