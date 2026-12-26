@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 orditela-core = { path = "../orditela-core" }
+orditela-sandbox = { path = "../orditela-sandbox" }
 
 [dev-dependencies]
 tempfile = "3.27"

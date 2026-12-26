@@ -13,11 +13,12 @@
 //!   active runs;
 //! - gracefully drain on explicit request or idle timeout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -32,9 +33,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use orditela_core::{EffectId, WakeCondition, YieldReason};
 use orditela_evolution::GraphPolicy;
 use orditela_policy_eval::Budget;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use sha2::{Digest, Sha256};
 
 use crate::evolution::{
     EvolutionPromoteRequest, EvolutionReceipt, EvolutionRequest, HumanApprovalToken, KernelSink,
@@ -45,6 +47,7 @@ use crate::host::{
     SupervisionEventKind, TaskSnapshot, TaskSpec, TaskState, WakeConditionWire, YieldReasonWire,
     ensure_private_dir, now_unix_ms, spawn_supervised_process,
 };
+use crate::layerfs::{GcPolicy, LayerStore};
 
 /// Environment variable selecting the Orditela local runtime home directory.
 pub const ORDITELA_HOME_ENV: &str = "ORDITELA_HOME";
@@ -56,7 +59,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 const SOCKET_NAME: &str = "shim.sock";
 const LOCK_NAME: &str = "shim.lock";
 const META_NAME: &str = "shim.meta.json";
-const CHUNK_SIZE: usize = 4096;
+const PIPE_READ_CHUNK: usize = 16 * 1024;
+const PIPE_COALESCE_BYTES: usize = 64 * 1024;
+const PIPE_FLUSH_WINDOW: Duration = Duration::from_millis(25);
+const POLICY_CACHE_CAPACITY: usize = 64;
 
 /// Resolve the default `$ORDITELA_HOME` directory.
 /// Honors `$ORDITELA_HOME` first, then `$XDG_RUNTIME_DIR/orditela`, then a
@@ -212,20 +218,55 @@ struct ActiveRun {
     cancel_flag: Arc<AtomicBool>,
 }
 
+/// Bounded LRU cache of admitted [`GraphPolicy`] instances keyed by
+/// `SHA-256(graph_json)` so repeated `policy.evaluate` RPCs skip JSON parsing
+/// and DAG admission.
+#[derive(Default)]
+struct PolicyCache {
+    order: VecDeque<[u8; 32]>,
+    entries: BTreeMap<[u8; 32], Arc<GraphPolicy>>,
+}
+
+impl PolicyCache {
+    fn get_or_admit(&mut self, graph_json: &str) -> Result<Arc<GraphPolicy>, String> {
+        let key: [u8; 32] = Sha256::digest(graph_json.as_bytes()).into();
+        if let Some(policy) = self.entries.get(&key).cloned() {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            return Ok(policy);
+        }
+        let admitted = Arc::new(
+            GraphPolicy::load_json(graph_json, Budget::build_class()).map_err(|e| e.to_string())?,
+        );
+        if self.entries.len() >= POLICY_CACHE_CAPACITY
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, admitted.clone());
+        Ok(admitted)
+    }
+}
+
 struct DaemonState {
     home: PathBuf,
     generation: u64,
     idle_timeout_ms: u64,
     kernel: Mutex<LocalKernel>,
     active_runs: Mutex<BTreeMap<String, ActiveRun>>,
+    policy_cache: Mutex<PolicyCache>,
     in_flight_rpcs: AtomicUsize,
     draining: AtomicBool,
     shutdown: AtomicBool,
     last_activity_ms: AtomicU64,
-    event_seq: AtomicU64,
-    event_notify: Notify,
+    event_cv_mu: Mutex<u64>,
+    event_cv: Condvar,
     watchdog_mu: Mutex<()>,
     watchdog_cv: Condvar,
+    shutdown_tx: Mutex<Option<OwnedFd>>,
 }
 
 impl DaemonState {
@@ -234,8 +275,10 @@ impl DaemonState {
     }
 
     fn notify_event(&self, seq: u64) {
-        let _ = self.event_seq.fetch_max(seq, Ordering::SeqCst);
-        self.event_notify.notify_waiters();
+        let mut guard = self.event_cv_mu.lock().unwrap();
+        let next = (*guard).max(seq).max(guard.saturating_add(1));
+        *guard = next;
+        self.event_cv.notify_all();
     }
 
     fn notify_watchdog(&self) {
@@ -243,9 +286,22 @@ impl DaemonState {
         self.watchdog_cv.notify_all();
     }
 
+    fn signal_shutdown_pipe(&self) {
+        if let Some(fd) = self.shutdown_tx.lock().unwrap().as_ref() {
+            let _ = rustix::io::write(fd, &[1u8]);
+        }
+    }
+
     fn notify_all_waiters(&self) {
-        self.event_notify.notify_waiters();
+        {
+            let mut guard = self.event_cv_mu.lock().unwrap();
+            *guard = guard.saturating_add(1);
+            self.event_cv.notify_all();
+        }
         self.notify_watchdog();
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.signal_shutdown_pipe();
+        }
     }
 
     fn active_count(&self) -> usize {
@@ -279,12 +335,12 @@ impl LocalShimServer {
     /// current process, bound to `home/shim.sock`.
     pub fn start(home: impl Into<PathBuf>, idle_timeout: Duration) -> Result<Self, IpcError> {
         let home_input = home.into();
-        let (home, _lock, listener, state) = bind_server(&home_input, idle_timeout)?;
-        let generation = state.generation;
-        let state_bg = state.clone();
-        let home_bg = home.clone();
+        let bound = bind_server(&home_input, idle_timeout)?;
+        let home = bound.home.clone();
+        let generation = bound.state.generation;
+        let state = bound.state.clone();
         let listener_thread = thread::spawn(move || {
-            run_accept_loop(home_bg, _lock, listener, state_bg);
+            run_accept_loop(bound);
         });
         Ok(Self {
             home,
@@ -301,8 +357,8 @@ impl LocalShimServer {
         idle_timeout: Duration,
     ) -> Result<(), IpcError> {
         let home_input = home.into();
-        let (home, lock, listener, state) = bind_server(&home_input, idle_timeout)?;
-        run_accept_loop(home, lock, listener, state);
+        let bound = bind_server(&home_input, idle_timeout)?;
+        run_accept_loop(bound);
         Ok(())
     }
 
@@ -337,7 +393,7 @@ impl LocalShimServer {
         self.state.draining.store(true, Ordering::SeqCst);
         self.state.shutdown.store(true, Ordering::SeqCst);
         self.state.notify_all_waiters();
-        let _ = UnixStream::connect(self.home.join(SOCKET_NAME));
+        self.state.signal_shutdown_pipe();
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
@@ -350,10 +406,16 @@ impl Drop for LocalShimServer {
     }
 }
 
-fn bind_server(
-    home_input: &Path,
-    idle_timeout: Duration,
-) -> Result<(PathBuf, File, UnixListener, Arc<DaemonState>), IpcError> {
+struct BoundServer {
+    home: PathBuf,
+    _lock: File,
+    listener: UnixListener,
+    bound_sock_identity: Option<(u64, u64)>,
+    shutdown_rx: OwnedFd,
+    state: Arc<DaemonState>,
+}
+
+fn bind_server(home_input: &Path, idle_timeout: Duration) -> Result<BoundServer, IpcError> {
     let home = ensure_private_dir(home_input)?;
     let lock_path = home.join(LOCK_NAME);
     let lock_file = OpenOptions::new()
@@ -371,12 +433,21 @@ fn bind_server(
     let mut kernel = LocalKernel::open(&home)?;
     let generation = kernel.bump_generation()?;
 
+    // Sweep stale ephemeral `cow/*` overlays left behind by any prior crash.
+    if let Ok(mut layer_store) = LayerStore::open(&home) {
+        let _ = layer_store.sweep_stale_workspaces(&BTreeSet::new());
+    }
+
     let sock_path = home.join(SOCKET_NAME);
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
     }
     let listener = UnixListener::bind(&sock_path)?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    let bound_sock_identity = fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
+    listener.set_nonblocking(true)?;
+    let (shutdown_rx, shutdown_tx) =
+        rustix::pipe::pipe().map_err(|e| IpcError::Io(io::Error::from(e)))?;
 
     let meta = MetaRecord {
         pid: std::process::id(),
@@ -397,26 +468,42 @@ fn bind_server(
         idle_timeout_ms: u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX),
         kernel: Mutex::new(kernel),
         active_runs: Mutex::new(BTreeMap::new()),
+        policy_cache: Mutex::new(PolicyCache::default()),
         in_flight_rpcs: AtomicUsize::new(0),
         draining: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(now_unix_ms()),
-        event_seq: AtomicU64::new(0),
-        event_notify: Notify::new(),
+        event_cv_mu: Mutex::new(0),
+        event_cv: Condvar::new(),
         watchdog_mu: Mutex::new(()),
         watchdog_cv: Condvar::new(),
+        shutdown_tx: Mutex::new(Some(shutdown_tx)),
     });
 
-    Ok((home, lock_file, listener, state))
+    Ok(BoundServer {
+        home,
+        _lock: lock_file,
+        listener,
+        bound_sock_identity,
+        shutdown_rx,
+        state,
+    })
 }
 
-fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Arc<DaemonState>) {
+fn run_accept_loop(bound: BoundServer) {
+    let BoundServer {
+        home,
+        _lock,
+        listener,
+        bound_sock_identity,
+        shutdown_rx,
+        state,
+    } = bound;
     let sock_path = home.join(SOCKET_NAME);
     // Event-driven watchdog for graceful idle drain and explicit drain completion
     // (zero periodic spin while active tasks run or when idle timeout is disabled).
-    {
+    let watchdog_handle = {
         let state = state.clone();
-        let sock = sock_path.clone();
         thread::spawn(move || {
             let mut guard = state.watchdog_mu.lock().unwrap();
             loop {
@@ -429,8 +516,8 @@ fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Ar
                 if draining && active == 0 && in_flight == 0 {
                     state.shutdown.store(true, Ordering::SeqCst);
                     drop(guard);
-                    state.event_notify.notify_waiters();
-                    let _ = UnixStream::connect(&sock);
+                    state.notify_all_waiters();
+                    state.signal_shutdown_pipe();
                     break;
                 }
                 if active > 0 || in_flight > 0 || state.idle_timeout_ms == 0 {
@@ -443,33 +530,68 @@ fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Ar
                     state.draining.store(true, Ordering::SeqCst);
                     state.shutdown.store(true, Ordering::SeqCst);
                     drop(guard);
-                    state.event_notify.notify_waiters();
-                    let _ = UnixStream::connect(&sock);
+                    state.notify_all_waiters();
+                    state.signal_shutdown_pipe();
                     break;
                 }
                 let remaining = Duration::from_millis(state.idle_timeout_ms - elapsed);
                 let (next_guard, _) = state.watchdog_cv.wait_timeout(guard, remaining).unwrap();
                 guard = next_guard;
             }
-        });
-    }
+        })
+    };
 
-    for incoming in listener.incoming() {
+    // Non-blocking poll on `(listener, shutdown_rx)` with a 500 ms bound so
+    // unlinking `--home` / `shim.sock` is detected immediately and can never
+    // leave the daemon permanently blocked in `__accept`.
+    let poll_timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 500_000_000,
+    };
+    loop {
         if state.shutdown.load(Ordering::SeqCst) {
             break;
         }
-        match incoming {
-            Ok(stream) => {
-                let state = state.clone();
-                thread::spawn(move || handle_connection(stream, state));
+        if let Some(expected_id) = bound_sock_identity {
+            let current_id = fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
+            if current_id != Some(expected_id) {
+                state.draining.store(true, Ordering::SeqCst);
+                state.shutdown.store(true, Ordering::SeqCst);
+                state.notify_all_waiters();
+                break;
             }
-            Err(_) => {
-                if state.shutdown.load(Ordering::SeqCst) {
-                    break;
+        }
+        let mut fds = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(&shutdown_rx, PollFlags::IN),
+        ];
+        match poll(&mut fds, Some(&poll_timeout)) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        if state.shutdown.load(Ordering::SeqCst) || fds[1].revents().contains(PollFlags::IN) {
+            break;
+        }
+        if fds[0].revents().contains(PollFlags::IN) {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let state = state.clone();
+                        thread::spawn(move || handle_connection(stream, state));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
                 }
             }
         }
     }
+
+    // Ensure watchdog exits cleanly with zero leaked threads.
+    state.shutdown.store(true, Ordering::SeqCst);
+    state.notify_all_waiters();
+    let _ = watchdog_handle.join();
 
     // Wait briefly for any in-flight RPC response (such as `evolution.promote`
     // or `shim.drain`) to flush to the peer before unlinking the socket and
@@ -489,7 +611,11 @@ fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Ar
         }
     }
 
-    let _ = fs::remove_file(&sock_path);
+    if let Some(expected_id) = bound_sock_identity
+        && fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino())) == Some(expected_id)
+    {
+        let _ = fs::remove_file(&sock_path);
+    }
 }
 
 struct InFlightRpcGuard<'a> {
@@ -613,16 +739,11 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
         return;
     };
     let mut cursor = params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
-        let _ = send_err(writer, id, -32603, "failed to initialize stream runtime");
-        return;
-    };
 
     loop {
-        // Arm the Notify waiter BEFORE reading the ledger so no supervision
-        // event or completion notification can be missed between query and wait.
-        let mut notified = Box::pin(state.event_notify.notified());
-        notified.as_mut().enable();
+        // Snapshot the monotonic notification counter BEFORE reading the ledger
+        // so no event or completion signal can be missed between query and wait.
+        let observed_gen = *state.event_cv_mu.lock().unwrap();
 
         let (events, snap) = {
             let kernel = state.kernel.lock().unwrap();
@@ -685,9 +806,12 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
             return;
         }
 
-        // Park with zero CPU / zero SQLite polling until the next event, task
-        // state transition, or daemon shutdown fires `event_notify`.
-        rt.block_on(notified);
+        // Park directly on the Condvar (zero per-stream Tokio runtime overhead,
+        // zero CPU / SQLite polling while waiting).
+        let mut guard = state.event_cv_mu.lock().unwrap();
+        while *guard == observed_gen && !state.shutdown.load(Ordering::SeqCst) {
+            guard = state.event_cv.wait(guard).unwrap();
+        }
     }
 }
 
@@ -834,8 +958,12 @@ fn dispatch_rpc(
             }
             let p: EvalParams =
                 serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
-            let policy = GraphPolicy::load_json(&p.graph_json, Budget::build_class())
-                .map_err(|e| (-32002, e.to_string()))?;
+            let policy = state
+                .policy_cache
+                .lock()
+                .unwrap()
+                .get_or_admit(&p.graph_json)
+                .map_err(|e| (-32002, e))?;
             let (channel, decision) = policy
                 .select_with_decision(&p.condition, &p.eligible)
                 .map_err(|e| (-32002, e.to_string()))?;
@@ -1088,6 +1216,13 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
     let stderr_pipe = spawned.take_stderr();
     let bg_state = state.clone();
     let bg_task_id = task_id.clone();
+    let has_cow = cow_ws.is_some();
+    let retain_cow = p
+        .spec
+        .metadata
+        .get("orditela.cow.retain")
+        .map(String::as_str)
+        == Some("true");
 
     thread::spawn(move || {
         let out_thread = stdout_pipe
@@ -1124,6 +1259,17 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
             TaskState::Failed
         };
 
+        if has_cow
+            && !retain_cow
+            && let Ok(mut store) = LayerStore::open(&bg_state.home)
+        {
+            let _ = store.finish_workspace(
+                &bg_task_id,
+                final_state == TaskState::Completed,
+                GcPolicy::default(),
+            );
+        }
+
         {
             let mut kernel = bg_state.kernel.lock().unwrap();
             // Do not overwrite an explicit Yielded state unless cancelled.
@@ -1156,33 +1302,88 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
     Ok(json!({ "task": running_snap }))
 }
 
-fn spawn_pipe_pump<R: Read + Send + 'static>(
+fn flush_pipe_batch(state: &DaemonState, task_id: &str, is_stderr: bool, acc: &mut Vec<u8>) {
+    if acc.is_empty() {
+        return;
+    }
+    let bytes = std::mem::take(acc);
+    let mut kernel = state.kernel.lock().unwrap();
+    if let Ok(ev) = kernel.append_output_chunk(task_id, is_stderr, bytes) {
+        drop(kernel);
+        state.notify_event(ev.seq);
+        state.touch();
+    }
+}
+
+fn spawn_pipe_pump<R: Read + AsFd + Send + 'static>(
     mut pipe: R,
     state: Arc<DaemonState>,
     task_id: String,
     is_stderr: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut buf = [0u8; CHUNK_SIZE];
+        let mut tmp = [0u8; PIPE_READ_CHUNK];
+        let mut acc: Vec<u8> = Vec::with_capacity(PIPE_COALESCE_BYTES);
+        let mut flush_deadline: Option<Instant> = None;
+
         loop {
-            match pipe.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let bytes = buf[..n].to_vec();
-                    let kind = if is_stderr {
-                        SupervisionEventKind::Stderr { bytes }
-                    } else {
-                        SupervisionEventKind::Stdout { bytes }
-                    };
-                    let mut kernel = state.kernel.lock().unwrap();
-                    if let Ok(ev) = kernel.append_event(&task_id, kind) {
-                        drop(kernel);
-                        state.notify_event(ev.seq);
-                        state.touch();
+            if acc.is_empty() {
+                // Zero-CPU blocking wait for the first byte of a batch.
+                match pipe.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&tmp[..n]);
+                        if acc.len() >= PIPE_COALESCE_BYTES {
+                            flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
+                            flush_deadline = None;
+                        } else {
+                            flush_deadline = Some(Instant::now() + PIPE_FLUSH_WINDOW);
+                        }
                     }
+                }
+                continue;
+            }
+
+            let remaining = flush_deadline
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::ZERO);
+            if remaining.is_zero() || acc.len() >= PIPE_COALESCE_BYTES {
+                flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
+                flush_deadline = None;
+                continue;
+            }
+
+            let ts = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            let mut fds = [PollFd::new(&pipe, PollFlags::IN)];
+            match poll(&mut fds, Some(&ts)) {
+                Ok(0) => {
+                    flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
+                    flush_deadline = None;
+                }
+                Ok(_) => match pipe.read(&mut tmp) {
+                    Ok(0) | Err(_) => {
+                        flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
+                        break;
+                    }
+                    Ok(n) => {
+                        acc.extend_from_slice(&tmp[..n]);
+                        if acc.len() >= PIPE_COALESCE_BYTES {
+                            flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
+                            flush_deadline = None;
+                        }
+                    }
+                },
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => {
+                    flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
+                    break;
                 }
             }
         }
+        flush_pipe_batch(&state, &task_id, is_stderr, &mut acc);
     })
 }
 

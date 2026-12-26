@@ -222,11 +222,36 @@ fn cow_snapshot_isolates_live_workspace_writes() {
     let snap = kernel.execute_local_process(&cap, spec).unwrap();
     assert_eq!(snap.state, TaskState::Completed);
     let cow_dir = snap.cow_workspace.expect("cow workspace path recorded");
+    let events = kernel.events_since(Some(&snap.task_id), 0, 64).unwrap();
+    let stdout: String = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            orditela_sdk::host::SupervisionEventKind::Stdout { bytes } => {
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stdout.trim(), "mutated");
+    assert!(
+        !cow_dir.exists(),
+        "ephemeral CoW overlay must be garbage-collected on exit"
+    );
+
+    // Deduplicated LayerStore commit retains the mutated checkpoint in CAS.
+    let store = orditela_sdk::layerfs::LayerStore::open(home.path()).unwrap();
+    let commit_id = store
+        .workspace_commit(&snap.task_id)
+        .unwrap()
+        .expect("checkpoint commit recorded");
+    let entries = store.commit_entries(&commit_id).unwrap();
+    let readme = entries
+        .iter()
+        .find(|e| e.rel_path == "README.txt")
+        .expect("README.txt entry present");
     assert_eq!(
-        fs::read_to_string(cow_dir.join("README.txt"))
-            .unwrap()
-            .trim(),
-        "mutated"
+        String::from_utf8(store.read_blob(&readme.digest).unwrap()).unwrap(),
+        "mutated\n"
     );
     assert_eq!(
         fs::read_to_string(&original).unwrap(),

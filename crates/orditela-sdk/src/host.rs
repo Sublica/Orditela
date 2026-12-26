@@ -13,8 +13,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,7 +30,10 @@ use orditela_evolution::{
 use orditela_sandbox::{Domain, Isolation, ResourceLimits};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::layerfs::{GcPolicy, LayerStore, is_excluded_dir_name};
 
 /// Rights bits used by the host-neutral [`CapabilityBroker`].
 pub mod rights {
@@ -804,12 +807,26 @@ pub struct LocalKernel {
     home: PathBuf,
     conn: Connection,
     broker: CapabilityBroker,
+    output_flushes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OutputRefRecord {
+    StdoutRef { offset: u64, len: u64 },
+    StderrRef { offset: u64, len: u64 },
+}
+
+fn task_output_log_path(home: &Path, task_id: &str) -> PathBuf {
+    let key = format!("{:x}", Sha256::digest(task_id.as_bytes()));
+    home.join("logs").join(format!("{key}.bin"))
 }
 
 impl LocalKernel {
     /// Open or initialize the single authoritative WAL ledger in `home`.
     pub fn open(home: impl AsRef<Path>) -> Result<Self, HostError> {
         let home = ensure_private_dir(home.as_ref())?;
+        fs::create_dir_all(home.join("logs"))?;
         let db_path = home.join("kernel.sqlite");
         let conn = Connection::open_with_flags(
             &db_path,
@@ -824,14 +841,53 @@ impl LocalKernel {
         }
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA wal_autocheckpoint=1000;
+             PRAGMA foreign_keys=ON;",
         )?;
         conn.execute_batch(KERNEL_SCHEMA)?;
         Ok(Self {
             home,
             conn,
             broker: CapabilityBroker::new(),
+            output_flushes: 0,
         })
+    }
+
+    /// Prune oldest events beyond `max_retained_events` across terminal tasks
+    /// and run a passive WAL checkpoint to keep `kernel.sqlite-wal` bounded.
+    pub fn maintenance_checkpoint(
+        &mut self,
+        max_retained_events: usize,
+    ) -> Result<usize, HostError> {
+        let deleted = if max_retained_events > 0 {
+            let cutoff: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                    params![max_retained_events as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(cutoff_seq) = cutoff {
+                self.conn.execute(
+                    "DELETE FROM events
+                     WHERE seq <= ?1
+                       AND task_id IN (
+                           SELECT task_id FROM tasks
+                           WHERE state IN ('completed', 'failed', 'stopped')
+                       )",
+                    params![cutoff_seq],
+                )?
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(deleted)
     }
 
     pub fn home(&self) -> &Path {
@@ -1101,14 +1157,94 @@ impl LocalKernel {
         task_id: &str,
         kind: SupervisionEventKind,
     ) -> Result<SupervisionEvent, HostError> {
-        let ts = now_unix_ms();
+        match kind {
+            SupervisionEventKind::Stdout { bytes } => {
+                self.append_output_chunk(task_id, false, bytes)
+            }
+            SupervisionEventKind::Stderr { bytes } => {
+                self.append_output_chunk(task_id, true, bytes)
+            }
+            other => {
+                let ts = now_unix_ms();
+                let kind_json =
+                    serde_json::to_string(&other).map_err(|e| HostError::Storage(e.to_string()))?;
+                self.conn.execute(
+                    "INSERT INTO events(task_id, timestamp_ms, kind_json) VALUES (?1, ?2, ?3)",
+                    params![task_id, ts as i64, &kind_json],
+                )?;
+                let seq = self.conn.last_insert_rowid() as u64;
+                Ok(SupervisionEvent {
+                    seq,
+                    task_id: task_id.to_owned(),
+                    timestamp_ms: ts,
+                    kind: other,
+                })
+            }
+        }
+    }
+
+    /// Persist one coalesced `stdout`/`stderr` byte chunk as raw binary bytes
+    /// in `$ORDITELA_HOME/logs/<hash>.bin` paired with a compact ~48-byte
+    /// pointer row in `events` under `PRAGMA synchronous=NORMAL` (preserving
+    /// `PRAGMA synchronous=FULL` for every control-plane/effect transition).
+    pub(crate) fn append_output_chunk(
+        &mut self,
+        task_id: &str,
+        is_stderr: bool,
+        bytes: Vec<u8>,
+    ) -> Result<SupervisionEvent, HostError> {
+        let log_path = task_output_log_path(&self.home, task_id);
+        if let Some(parent) = log_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+        }
+        let offset = file.seek(SeekFrom::End(0))?;
+        file.write_all(&bytes)?;
+        let len = bytes.len() as u64;
+        drop(file);
+
+        let record = if is_stderr {
+            OutputRefRecord::StderrRef { offset, len }
+        } else {
+            OutputRefRecord::StdoutRef { offset, len }
+        };
         let kind_json =
-            serde_json::to_string(&kind).map_err(|e| HostError::Storage(e.to_string()))?;
-        self.conn.execute(
+            serde_json::to_string(&record).map_err(|e| HostError::Storage(e.to_string()))?;
+        let ts = now_unix_ms();
+
+        // Decouple bulk output chunks from per-chunk fsync while immediately
+        // restoring `synchronous=FULL` for control-plane/effect ledger writes.
+        let _ = self.conn.execute_batch("PRAGMA synchronous=NORMAL;");
+        let insert_res = self.conn.execute(
             "INSERT INTO events(task_id, timestamp_ms, kind_json) VALUES (?1, ?2, ?3)",
             params![task_id, ts as i64, &kind_json],
-        )?;
-        let seq = self.conn.last_insert_rowid() as u64;
+        );
+        let seq = if insert_res.is_ok() {
+            self.conn.last_insert_rowid() as u64
+        } else {
+            0
+        };
+        let _ = self.conn.execute_batch("PRAGMA synchronous=FULL;");
+        insert_res?;
+
+        self.output_flushes = self.output_flushes.saturating_add(1);
+        if self.output_flushes.is_multiple_of(64) {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+
+        let kind = if is_stderr {
+            SupervisionEventKind::Stderr { bytes }
+        } else {
+            SupervisionEventKind::Stdout { bytes }
+        };
         Ok(SupervisionEvent {
             seq,
             task_id: task_id.to_owned(),
@@ -1657,10 +1793,26 @@ impl LocalKernel {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
+        let mut open_logs: BTreeMap<String, File> = BTreeMap::new();
         rows.into_iter()
             .map(|(seq, tid, ts, kind_json)| {
-                let kind: SupervisionEventKind = serde_json::from_str(&kind_json)
-                    .map_err(|e| HostError::Storage(e.to_string()))?;
+                let kind =
+                    if let Ok(output_ref) = serde_json::from_str::<OutputRefRecord>(&kind_json) {
+                        let (is_stderr, offset, len) = match output_ref {
+                            OutputRefRecord::StdoutRef { offset, len } => (false, offset, len),
+                            OutputRefRecord::StderrRef { offset, len } => (true, offset, len),
+                        };
+                        let bytes =
+                            read_output_log_slice(&self.home, &tid, offset, len, &mut open_logs)?;
+                        if is_stderr {
+                            SupervisionEventKind::Stderr { bytes }
+                        } else {
+                            SupervisionEventKind::Stdout { bytes }
+                        }
+                    } else {
+                        serde_json::from_str(&kind_json)
+                            .map_err(|e| HostError::Storage(e.to_string()))?
+                    };
                 Ok(SupervisionEvent {
                     seq: seq as u64,
                     task_id: tid,
@@ -1688,6 +1840,7 @@ impl LocalKernel {
 
         let spawned = spawn_supervised_process(&self.home, &task_id, &spec, None)?;
         let pid = spawned.pid();
+        let has_cow = spawned.cow_workspace().is_some();
         self.update_task_runtime(
             &task_id,
             TaskState::Running,
@@ -1709,6 +1862,16 @@ impl LocalKernel {
         } else {
             TaskState::Failed
         };
+        if has_cow
+            && spec.metadata.get("orditela.cow.retain").map(String::as_str) != Some("true")
+            && let Ok(mut store) = LayerStore::open(&self.home)
+        {
+            let _ = store.finish_workspace(
+                &task_id,
+                final_state == TaskState::Completed,
+                GcPolicy::default(),
+            );
+        }
         self.update_task_runtime(&task_id, final_state, Some(pid), status_code, None)?;
         self.append_event(
             &task_id,
@@ -1719,6 +1882,31 @@ impl LocalKernel {
         )?;
         self.task_snapshot(&task_id)
     }
+}
+
+fn read_output_log_slice(
+    home: &Path,
+    task_id: &str,
+    offset: u64,
+    len: u64,
+    cache: &mut BTreeMap<String, File>,
+) -> Result<Vec<u8>, HostError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let file = match cache.get_mut(task_id) {
+        Some(f) => f,
+        None => {
+            let path = task_output_log_path(home, task_id);
+            let opened = File::open(&path)?;
+            cache.insert(task_id.to_owned(), opened);
+            cache.get_mut(task_id).expect("just inserted")
+        }
+    };
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 /// Handle to a running local child process (either unconfined or OS-confined).
@@ -1810,39 +1998,29 @@ impl SpawnedProcess {
     }
 }
 
-/// Clone `src` into `dst` using APFS copy-on-write when available, falling back
-/// to a recursive file copy so the snapshot never shares mutable state.
+/// Clone `src` into `dst` using native OS copy-on-write reflinks per file
+/// (`clonefile(2)` on macOS APFS, `FICLONE` on Linux), excluding heavy
+/// ephemeral build/cache directories (`target/`, `node_modules/`, etc.).
+#[allow(dead_code)]
 pub(crate) fn clone_cow_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let cloned = Command::new("/bin/cp")
-            .arg("-Rc")
-            .arg(src)
-            .arg(dst)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if cloned {
-            return Ok(());
-        }
-    }
-    copy_dir_recursive(src, dst)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+        let name = entry.file_name();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if name.to_str().is_some_and(is_excluded_dir_name) {
+                continue;
+            }
+            clone_cow_tree(&entry.path(), &dst.join(&name))?;
+        } else if file_type.is_symlink() {
+            let link_target = fs::read_link(entry.path())?;
+            std::os::unix::fs::symlink(link_target, dst.join(&name))?;
         } else {
-            fs::copy(entry.path(), target)?;
+            let target = dst.join(&name);
+            if orditela_sandbox::clone_file(&entry.path(), &target).is_err() {
+                fs::copy(entry.path(), &target)?;
+            }
         }
     }
     Ok(())
@@ -1856,6 +2034,18 @@ pub(crate) fn spawn_supervised_process(
     spec: &TaskSpec,
     caller_env: Option<&[(String, String)]>,
 ) -> Result<SpawnedProcess, HostError> {
+    spawn_supervised_process_with_extra_roots(home, task_id, spec, caller_env, &[])
+}
+
+pub(crate) fn spawn_supervised_process_with_extra_roots(
+    home: &Path,
+    task_id: &str,
+    spec: &TaskSpec,
+    caller_env: Option<&[(String, String)]>,
+    extra_writable_roots: &[PathBuf],
+) -> Result<SpawnedProcess, HostError> {
+    let mut all_extra_roots: Vec<PathBuf> = extra_writable_roots.to_vec();
+    let mut cow_build_cache: Option<PathBuf> = None;
     let (cow_workspace, confined_target): (Option<PathBuf>, Option<(PathBuf, bool, bool)>) =
         match &spec.write_boundary {
             WriteBoundary::Unrestricted => (None, None),
@@ -1872,15 +2062,14 @@ pub(crate) fn spawn_supervised_process(
                 allow_network,
                 allow_children,
             } => {
-                let cow_dir = home.join("cow").join(task_id).join("workspace");
-                if cow_dir.exists() {
-                    let _ = fs::remove_dir_all(&cow_dir);
-                }
-                clone_cow_tree(workspace_root, &cow_dir)?;
-                let canon = fs::canonicalize(&cow_dir)?;
+                let mut store = LayerStore::open(home)?;
+                let branch = format!("task/{task_id}");
+                let overlay = store.provision_workspace(task_id, workspace_root, Some(&branch))?;
+                all_extra_roots.push(overlay.build_cache_dir.clone());
+                cow_build_cache = Some(overlay.build_cache_dir);
                 (
-                    Some(canon.clone()),
-                    Some((canon, *allow_network, *allow_children)),
+                    Some(overlay.work_dir),
+                    Some((overlay.overlay_root, *allow_network, *allow_children)),
                 )
             }
         };
@@ -1903,7 +2092,13 @@ pub(crate) fn spawn_supervised_process(
                     command.env(k, v);
                 }
             }
-            (false, BTreeMap::new())
+            let mut env_overrides = BTreeMap::new();
+            if let Some(cache_dir) = &cow_build_cache {
+                let val = cache_dir.to_string_lossy().into_owned();
+                command.env("CARGO_TARGET_DIR", &val);
+                env_overrides.insert("CARGO_TARGET_DIR".to_owned(), val);
+            }
+            (false, env_overrides)
         }
         EnvPolicy::InheritWithOverrides(overrides) => {
             if let Some(vars) = caller_env {
@@ -1911,10 +2106,16 @@ pub(crate) fn spawn_supervised_process(
                     command.env(k, v);
                 }
             }
-            for (k, v) in overrides {
+            let mut merged = overrides.clone();
+            if let Some(cache_dir) = &cow_build_cache {
+                merged
+                    .entry("CARGO_TARGET_DIR".to_owned())
+                    .or_insert_with(|| cache_dir.to_string_lossy().into_owned());
+            }
+            for (k, v) in &merged {
                 command.env(k, v);
             }
-            (false, overrides.clone())
+            (false, merged)
         }
         EnvPolicy::ExplicitOnly(vars) => {
             command.env_clear();
@@ -1937,8 +2138,13 @@ pub(crate) fn spawn_supervised_process(
     if let Some((writable_root, allow_network, allow_children)) = confined_target {
         let adapter =
             orditela_sandbox::platform().map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        let domain = Domain::writable(&writable_root, domain_env)
+        let mut domain = Domain::writable(&writable_root, domain_env)
             .map_err(|e| HostError::SandboxRefused(e.to_string()))?;
+        for extra in &all_extra_roots {
+            domain = domain
+                .with_extra_writable_root(extra)
+                .map_err(|e| HostError::SandboxRefused(e.to_string()))?;
+        }
         let isolation = Isolation {
             fs_scoped: true,
             net_deny: !allow_network,
