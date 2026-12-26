@@ -5,13 +5,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use orditela_sandbox::{
     HostMemoryPressure, HostMemoryStatus, ResourceBudgetExceeded, ResourceBudgetReason,
@@ -554,48 +554,34 @@ fn reap_watchdog(watchdog: &mut Child) {
 }
 
 fn watchdog() -> ExitCode {
-    let mut registration = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match std::io::stdin().read(&mut byte) {
-            Ok(0) => return ExitCode::SUCCESS,
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => registration.push(byte[0]),
-            Err(_) => return ExitCode::from(70),
-        }
+    let mut reader = BufReader::new(std::io::stdin());
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => return ExitCode::SUCCESS,
+        Ok(_) => {}
+        Err(_) => return ExitCode::from(70),
     }
-    let Ok(registration) = String::from_utf8(registration) else {
+    let Some(root) = line.trim().parse::<libc::pid_t>().ok() else {
         return ExitCode::from(64);
     };
-    let Some(root) = registration.parse::<libc::pid_t>().ok() else {
-        return ExitCode::from(64);
-    };
-    let (eof_sender, eof) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        loop {
-            match std::io::stdin().read(&mut byte) {
-                Ok(0) => {
-                    let _ = eof_sender.send(true);
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    let _ = eof_sender.send(false);
-                    break;
+    let mut cache = TreeCache::default();
+    cache.known.insert(root);
+    // Block purely on stdin pipe EOF / incremental descendant-PID updates from
+    // the parent guard process (0 Hz idle polling instead of 40 Hz tree scans).
+    let clean_eof = loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break true,
+            Ok(_) => {
+                if let Some(pid_str) = line.trim().strip_prefix('+')
+                    && let Ok(pid) = pid_str.parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    cache.known.insert(pid);
                 }
             }
+            Err(_) => break false,
         }
-    });
-    let mut cache = TreeCache::default();
-    let clean_eof = loop {
-        cache.scan(root);
-        match eof.try_recv() {
-            Ok(clean) => break clean,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
-        }
-        thread::sleep(Duration::from_millis(25));
     };
     kill_tree(root, &mut cache);
     if clean_eof {
@@ -675,10 +661,22 @@ fn apply_tree_action(
     false
 }
 
-fn apply_control_update(limits: &mut ResourceLimits, path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
+fn apply_control_update(
+    limits: &mut ResourceLimits,
+    path: &Path,
+    last_stamp: &mut Option<(u64, Option<SystemTime>)>,
+) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
     };
+    let stamp = (meta.len(), meta.modified().ok());
+    if last_stamp.as_ref() == Some(&stamp) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    *last_stamp = Some(stamp);
     match ResourceLimits::parse_control_record(&text) {
         Ok(update) => {
             // Darwin has no per-process swap limit surface. A record carrying
@@ -686,10 +684,25 @@ fn apply_control_update(limits: &mut ResourceLimits, path: &Path) {
             // safer than pretending it was enforced.
             if update.swap_max_bytes.is_none() {
                 *limits = update;
+                return true;
             }
         }
         Err(error) => eprintln!("orditela-darwin-guard: ignored malformed control update: {error}"),
     }
+    false
+}
+
+fn near_budget_pressure(sample: Sample, limits: ResourceLimits) -> bool {
+    let near_soft = limits
+        .memory_soft_cap_bytes
+        .is_some_and(|cap| sample.resident_bytes.saturating_mul(10) >= cap.saturating_mul(7));
+    let near_hard = limits
+        .memory_hard_cap_bytes
+        .is_some_and(|cap| sample.resident_bytes.saturating_mul(10) >= cap.saturating_mul(7));
+    let near_pids = limits
+        .max_pids
+        .is_some_and(|cap| sample.process_count.saturating_mul(4) >= cap.saturating_mul(3));
+    near_soft || near_hard || near_pids
 }
 
 fn guard(config: Config) -> ExitCode {
@@ -749,9 +762,14 @@ fn guard(config: Config) -> ExitCode {
     let mut throttle = ThrottleState::new();
     let mut throttle_announced_processes = 0u64;
     let mut externally_held = false;
+    let mut last_control_stamp: Option<(u64, Option<SystemTime>)> = None;
+    let mut last_status_written: Option<(Sample, ResourceLimits, Instant)> = None;
+    let mut forwarded_pids: BTreeSet<libc::pid_t> = BTreeSet::from([root]);
+    let started_at = Instant::now();
+    let steady_sample = config.sample.max(Duration::from_millis(250));
 
     loop {
-        apply_control_update(&mut limits, &control);
+        let control_updated = apply_control_update(&mut limits, &control, &mut last_control_stamp);
         match watchdog.try_wait() {
             Ok(Some(_)) | Err(_) => {
                 terminate_tree(root, &mut cache, &mut child);
@@ -772,6 +790,20 @@ fn guard(config: Config) -> ExitCode {
         }
 
         let pids = cache.scan(root);
+        // Forward newly observed descendant PIDs to the passive watchdog over
+        // its stdin pipe so it keeps full lineage knowledge with 0 Hz polling.
+        if let Some(stdin) = watchdog.stdin.as_mut() {
+            let mut wrote_any = false;
+            for &pid in &pids {
+                if forwarded_pids.insert(pid) {
+                    let _ = writeln!(stdin, "+{pid}");
+                    wrote_any = true;
+                }
+            }
+            if wrote_any {
+                let _ = stdin.flush();
+            }
+        }
         if apply_tree_action(&action, &pids, root, &mut externally_held) {
             terminate_tree(root, &mut cache, &mut child);
             reap_watchdog(&mut watchdog);
@@ -781,7 +813,19 @@ fn guard(config: Config) -> ExitCode {
             return ExitCode::from(EXIT_BUDGET_EXCEEDED);
         }
         let sample = measure(&pids);
-        write_tree_status(&status, sample, limits, None);
+        let should_write_status = match last_status_written {
+            None => true,
+            Some((prev_sample, prev_limits, written_at)) => {
+                prev_limits != limits
+                    || prev_sample.process_count != sample.process_count
+                    || prev_sample.resident_bytes.abs_diff(sample.resident_bytes) >= 64 * 1024
+                    || written_at.elapsed() >= Duration::from_secs(1)
+            }
+        };
+        if should_write_status {
+            write_tree_status(&status, sample, limits, None);
+            last_status_written = Some((sample, limits, Instant::now()));
+        }
         if let Some(reason) = autonomous_eviction_reason(sample, limits) {
             let exceeded = ResourceBudgetExceeded {
                 resident_bytes: sample.resident_bytes,
@@ -824,7 +868,17 @@ fn guard(config: Config) -> ExitCode {
         } else {
             throttle.maintain(&pids, root, soft_breach);
         }
-        thread::sleep(config.sample);
+        let sleep_for = if soft_breach
+            || externally_held
+            || control_updated
+            || started_at.elapsed() < Duration::from_millis(500)
+            || near_budget_pressure(sample, limits)
+        {
+            config.sample
+        } else {
+            steady_sample
+        };
+        thread::sleep(sleep_for);
     }
 }
 

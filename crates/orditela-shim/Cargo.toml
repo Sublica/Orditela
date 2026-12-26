@@ -12,6 +12,9 @@ orditela-sandbox = { path = "../orditela-sandbox" }
 orditela-sdk = { path = "../orditela-sdk" }
 orditela-shell = { path = "../orditela-shell" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["event", "pipe"] }
+
 [dev-dependencies]
 tempfile = "3.27"
 

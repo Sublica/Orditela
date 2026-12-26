@@ -1043,6 +1043,7 @@ name = "orditela-broker"
 version = "0.1.0"
 dependencies = [
  "orditela-core",
+ "orditela-sandbox",
  "tempfile",
 ]
 
@@ -1159,6 +1160,7 @@ dependencies = [
  "orditela-sandbox",
  "orditela-sdk",
  "orditela-shell",
+ "rustix",
  "tempfile",
 ]
 

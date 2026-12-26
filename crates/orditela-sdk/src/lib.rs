@@ -16,6 +16,8 @@ pub mod evolution;
 pub mod host;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod ipc;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod layerfs;
 pub mod policy;
 pub mod runtime;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -19,7 +19,8 @@ pub use orditela_evolution::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runner {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs;
+    use std::fs::{self, File};
+    use std::io::Read as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::Instant;
@@ -36,8 +37,9 @@ mod runner {
     };
     use crate::host::{
         CapId, EnvPolicy, HostError, LocalKernel, SupervisionEvent, SupervisionEventKind, TaskSpec,
-        TaskState, WriteBoundary, clone_cow_tree, now_unix_ms, rights, spawn_supervised_process,
+        TaskState, WriteBoundary, now_unix_ms, rights, spawn_supervised_process_with_extra_roots,
     };
+    use crate::layerfs::{GcPolicy, LayerStore, STREAM_CHUNK_BYTES, is_excluded_dir_name};
 
     fn default_true() -> bool {
         true
@@ -585,6 +587,19 @@ mod runner {
             }
         }
 
+        // Automatically commit final checkpoint and GC the ephemeral CoW
+        // overlay workspace on exit (retaining deduplicated CAS commits and
+        // preserving the shared warm build cache).
+        if prepared.cow_workspace.is_some()
+            && let Ok(mut store) = LayerStore::open(home)
+        {
+            let succeeded = !matches!(
+                receipt.status,
+                PromotionStatus::GatesFailed | PromotionStatus::KernelBoundaryFrozen
+            );
+            let _ = store.finish_workspace(&evolution_id, succeeded, GcPolicy::default());
+        }
+
         Ok(receipt)
     }
 
@@ -599,30 +614,19 @@ mod runner {
                 allow_network,
                 allow_children,
             } => {
-                let snapshot_root = home.join("cow").join(evolution_id);
-                if snapshot_root.exists() {
-                    let _ = fs::remove_dir_all(&snapshot_root);
-                }
-                let work_dir = snapshot_root.join("workspace");
-                let tmp_dir = snapshot_root.join("tmp");
-                let target_dir = snapshot_root.join("target");
-                clone_cow_tree(workspace_root, &work_dir)?;
-                fs::create_dir_all(&tmp_dir)?;
-                fs::create_dir_all(&target_dir)?;
-
-                let confined_root = fs::canonicalize(&snapshot_root)?;
-                let canon_work = fs::canonicalize(&work_dir)?;
-                let canon_tmp = fs::canonicalize(&tmp_dir)?;
-                let canon_target = fs::canonicalize(&target_dir)?;
+                let mut store = LayerStore::open(home)?;
+                let branch = format!("evolution/{evolution_id}");
+                let overlay =
+                    store.provision_workspace(evolution_id, workspace_root, Some(&branch))?;
                 Ok(PreparedWorkspace {
-                    confined_root,
-                    work_dir: canon_work.clone(),
-                    tmp_dir: Some(canon_tmp),
-                    target_dir: Some(canon_target),
+                    confined_root: overlay.overlay_root,
+                    work_dir: overlay.work_dir.clone(),
+                    tmp_dir: Some(overlay.tmp_dir),
+                    target_dir: Some(overlay.build_cache_dir),
                     allow_network: *allow_network,
                     allow_children: *allow_children,
                     boundary_mode: "cow_snapshot",
-                    cow_workspace: Some(canon_work),
+                    cow_workspace: Some(overlay.work_dir),
                 })
             }
             EvolutionIsolation::ConfinedRoot {
@@ -724,9 +728,16 @@ mod runner {
             allow_children: prepared.allow_children,
         };
 
+        let extra_roots: Vec<PathBuf> = prepared.target_dir.iter().cloned().collect();
         let start = Instant::now();
         let gate_task_id = format!("{evolution_id}-gate-{gate_index}");
-        match spawn_supervised_process(home, &gate_task_id, &spec, caller_env) {
+        match spawn_supervised_process_with_extra_roots(
+            home,
+            &gate_task_id,
+            &spec,
+            caller_env,
+            &extra_roots,
+        ) {
             Ok(spawned) => {
                 let (stdout, stderr, code) = spawned.wait_and_collect()?;
                 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -888,9 +899,16 @@ mod runner {
                 }
                 Ok(meta) if meta.is_file() => {
                     hasher.update(b"F");
-                    let bytes = fs::read(&full)?;
-                    hasher.update((bytes.len() as u64).to_le_bytes());
-                    hasher.update(&bytes);
+                    hasher.update(meta.len().to_le_bytes());
+                    let mut file = File::open(&full)?;
+                    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
                 }
                 Ok(_) => {
                     hasher.update(b"D");
@@ -913,7 +931,7 @@ mod runner {
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name();
-            if name == ".git" {
+            if name == ".git" || name.to_str().is_some_and(is_excluded_dir_name) {
                 continue;
             }
             let path = entry.path();

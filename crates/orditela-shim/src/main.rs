@@ -4,6 +4,7 @@
 //! immediately, used to prove the daemon outlives a real host exit.
 #![deny(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -108,10 +109,15 @@ orditela-shim: detached execution daemon with durable reattach
 ";
 
 const OUTCOME_LOG: &str = "outcome.log";
+/// Maximum number of recent events retained in RAM by `orditela-shim run`.
+/// Older cursors are replayed directly from `events.wal` on disk.
+const MAX_IN_MEMORY_HISTORY: usize = 1024;
 
 /// The execution-plane state every attached host serializes through:
 /// the WAL is written before broadcast, replay serves only events past
-/// the host's cursor, and watchers see every later event in order.
+/// the host's cursor (using the bounded in-memory ring buffer for recent
+/// cursors and disk replay for older ones), and watchers see every later
+/// event in order.
 struct Hub {
     state: Mutex<State>,
     done: AtomicBool,
@@ -119,9 +125,25 @@ struct Hub {
 
 struct State {
     wal: Wal,
-    history: Vec<Event>,
+    wal_dir: PathBuf,
+    history: VecDeque<Event>,
     seq: u64,
     watchers: Vec<Sender<Event>>,
+}
+
+impl State {
+    fn from_recovered(wal: Wal, wal_dir: PathBuf, recovered: Vec<Event>) -> Self {
+        let seq = recovered.iter().map(|event| event.seq).max().unwrap_or(0);
+        let skip = recovered.len().saturating_sub(MAX_IN_MEMORY_HISTORY);
+        let history: VecDeque<Event> = recovered.into_iter().skip(skip).collect();
+        Self {
+            wal,
+            wal_dir,
+            history,
+            seq,
+            watchers: Vec::new(),
+        }
+    }
 }
 
 impl Hub {
@@ -138,7 +160,10 @@ impl Hub {
         if state.wal.append(&event).is_err() {
             return;
         }
-        state.history.push(event.clone());
+        if state.history.len() >= MAX_IN_MEMORY_HISTORY {
+            state.history.pop_front();
+        }
+        state.history.push_back(event.clone());
         state
             .watchers
             .retain(|sink| sink.send(event.clone()).is_ok());
@@ -149,12 +174,24 @@ impl Hub {
     /// already finished.
     fn attach(&self, last_seq: u64) -> (Vec<Event>, Option<Receiver<Event>>) {
         let mut state = self.state.lock().unwrap();
-        let backlog: Vec<Event> = state
-            .history
-            .iter()
-            .filter(|event| event.seq > last_seq)
-            .cloned()
-            .collect();
+        let oldest_in_mem = state.history.front().map(|e| e.seq).unwrap_or(u64::MAX);
+        let backlog: Vec<Event> = if state.seq > 0 && last_seq.saturating_add(1) < oldest_in_mem {
+            Wal::read_since(&state.wal_dir, last_seq).unwrap_or_else(|_| {
+                state
+                    .history
+                    .iter()
+                    .filter(|event| event.seq > last_seq)
+                    .cloned()
+                    .collect()
+            })
+        } else {
+            state
+                .history
+                .iter()
+                .filter(|event| event.seq > last_seq)
+                .cloned()
+                .collect()
+        };
         if self.done.load(Ordering::SeqCst) {
             (backlog, None)
         } else {
@@ -267,14 +304,8 @@ fn run_daemon(dir: &Path, id: &str, domain: &str, count: u64) -> std::io::Result
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
     let (wal, history) = Wal::open(dir)?;
-    let seq = history.iter().map(|event| event.seq).max().unwrap_or(0);
     let hub = Arc::new(Hub {
-        state: Mutex::new(State {
-            wal,
-            history,
-            seq,
-            watchers: Vec::new(),
-        }),
+        state: Mutex::new(State::from_recovered(wal, dir.to_path_buf(), history)),
         done: AtomicBool::new(false),
     });
     Descriptor::register(dir, id, std::process::id(), &socket)?;
@@ -307,14 +338,8 @@ fn run_daemon(dir: &Path, id: &str, domain: &str, count: u64) -> std::io::Result
     std::fs::create_dir_all(dir)?;
     let socket = endpoint(dir, id);
     let (wal, history) = Wal::open(dir)?;
-    let seq = history.iter().map(|event| event.seq).max().unwrap_or(0);
     let hub = Arc::new(Hub {
-        state: Mutex::new(State {
-            wal,
-            history,
-            seq,
-            watchers: Vec::new(),
-        }),
+        state: Mutex::new(State::from_recovered(wal, dir.to_path_buf(), history)),
         done: AtomicBool::new(false),
     });
     Descriptor::register(dir, id, std::process::id(), &socket)?;

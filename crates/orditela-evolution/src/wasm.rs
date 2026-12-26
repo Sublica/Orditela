@@ -12,9 +12,24 @@
 //! than clamped.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+
+fn shared_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        Engine::new(&config)
+    })
+}
+
+fn shared_empty_linker() -> &'static Linker<StoreLimits> {
+    static LINKER: OnceLock<Linker<StoreLimits>> = OnceLock::new();
+    LINKER.get_or_init(|| Linker::<StoreLimits>::new(shared_engine()))
+}
 
 /// Exported entrypoint name required on every admitted Wasm policy module.
 pub const SELECT_EXPORT: &str = "select";
@@ -112,7 +127,6 @@ impl std::error::Error for WasmPolicyError {}
 /// An admitted, immutable, zero-import WebAssembly policy module.
 #[derive(Clone, Debug)]
 pub struct WasmPolicy {
-    engine: Engine,
     module: Module,
     budget: WasmBudget,
     fingerprint: String,
@@ -122,10 +136,8 @@ impl WasmPolicy {
     /// Validate and admit raw WebAssembly binary bytes under `budget`.
     pub fn load_bytes(bytes: &[u8], budget: WasmBudget) -> Result<Self, WasmPolicyError> {
         budget.validate()?;
-        let mut config = Config::default();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config);
-        let module = Module::new(&engine, bytes)
+        let engine = shared_engine();
+        let module = Module::new(engine, bytes)
             .map_err(|e| WasmPolicyError::InvalidModule(e.to_string()))?;
 
         // Enforce zero ambient authority: no host imports are permitted.
@@ -153,7 +165,6 @@ impl WasmPolicy {
 
         let fingerprint = format!("{:x}", Sha256::digest(bytes));
         Ok(Self {
-            engine,
             module,
             budget,
             fingerprint,
@@ -188,14 +199,13 @@ impl WasmPolicy {
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.budget.max_memory_bytes)
             .build();
-        let mut store: Store<StoreLimits> = Store::new(&self.engine, limits);
+        let mut store: Store<StoreLimits> = Store::new(shared_engine(), limits);
         store.limiter(|state| state);
         store
             .set_fuel(self.budget.fuel_limit)
             .map_err(|e| WasmPolicyError::Trap(e.to_string()))?;
 
-        let linker = Linker::<StoreLimits>::new(&self.engine);
-        let instance = linker
+        let instance = shared_empty_linker()
             .instantiate_and_start(&mut store, &self.module)
             .map_err(|e| WasmPolicyError::InstantiationFailed(e.to_string()))?;
         let select = instance
