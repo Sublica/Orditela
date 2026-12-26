@@ -1255,6 +1255,7 @@ fn prune_empty_parents(root: &Path, mut cursor: Option<&Path>) {
     }
 }
 
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 fn remove_file_force(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -1269,9 +1270,11 @@ fn remove_file_force(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 fn remove_dir_all_force(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        #[allow(clippy::permissions_set_readonly_false)]
         fn clear_readonly_tree(dir: &Path) {
             let Ok(entries) = fs::read_dir(dir) else {
                 return;

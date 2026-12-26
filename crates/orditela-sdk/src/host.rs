@@ -1203,6 +1203,7 @@ impl LocalKernel {
     }
 
     /// Increment and return the persistent monotonic daemon generation.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn bump_generation(&mut self) -> Result<u64, HostError> {
         let current: u64 = self
             .conn
@@ -2264,6 +2265,7 @@ impl SpawnedProcess {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn try_wait_exit_code(&mut self) -> io::Result<Option<Option<i32>>> {
         match self {
             Self::Direct { child, .. } => Ok(child.try_wait()?.map(|s| s.code())),
@@ -2271,6 +2273,7 @@ impl SpawnedProcess {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn kill_tree(&mut self) {
         match self {
             Self::Direct { child, .. } => {

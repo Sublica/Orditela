@@ -58,6 +58,7 @@ fn main() -> ExitCode {
 }
 
 fn create_dir(dir: &Path) -> CliResult<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
