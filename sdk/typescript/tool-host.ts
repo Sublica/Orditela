@@ -115,7 +115,7 @@ export interface ToolPort {
   execute(binding: Readonly<ToolBinding>, prepared: Prepared): MaybePromise<ToolReceipt>;
   /** Look up independent evidence only. Never execute on a miss. */
   lookup(binding: Readonly<ToolBinding>): MaybePromise<ToolReceipt>;
-  /** Optional JSON-native execution returning a structured value bound to binding.effect. */
+  /** Optional JSON-native execution returning a structured value bound to binding.effect, or undefined/null if uncertain. Use execute() + jsonReceipt(binding, null) to settle literal JSON null. */
   executeJson?(binding: Readonly<ToolBinding>, prepared: Prepared): MaybePromise<unknown>;
   /** Optional JSON-native lookup returning structured independent evidence, or undefined/null if unknown. */
   lookupJson?(binding: Readonly<ToolBinding>): MaybePromise<unknown>;
@@ -309,7 +309,7 @@ export class ToolHost {
         if (lookup) {
           if (typeof this.#port.lookupJson === "function") {
             const val = await this.#port.lookupJson(binding);
-            receipt = val === undefined ? null : { effect: binding.effect, outcome_json: val };
+            receipt = val === undefined || val === null ? null : { effect: binding.effect, outcome_json: val };
           } else {
             receipt = await this.#port.lookup(binding);
           }
@@ -325,7 +325,7 @@ export class ToolHost {
           const frozen = Object.freeze(Object.fromEntries(values));
           if (typeof this.#port.executeJson === "function") {
             const val = await this.#port.executeJson(binding, frozen);
-            receipt = val === undefined ? null : { effect: binding.effect, outcome_json: val };
+            receipt = val === undefined || val === null ? null : { effect: binding.effect, outcome_json: val };
           } else {
             receipt = await this.#port.execute(binding, frozen);
           }
