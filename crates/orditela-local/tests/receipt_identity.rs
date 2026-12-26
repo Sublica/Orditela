@@ -23,6 +23,7 @@ impl Executor<Write, Outcome> for Unreliable {
 fn recovery_checks_the_original_identity_even_without_executor_deduplication() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
