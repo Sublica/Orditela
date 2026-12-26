@@ -311,3 +311,111 @@ fn terminal_task_with_over_256_events_drains_completely_without_truncation() {
 
     server.shutdown();
 }
+
+#[test]
+fn policy_presets_native_graph_and_strict_task_spec_decoder() {
+    use orditela_sdk::host::{EnvPolicy, WriteBoundary, decode_task_spec_value};
+    use serde_json::json;
+
+    // 1. Strict task spec decoder accepts camelCase, snake_case, and flat presets (O-05).
+    let flat = decode_task_spec_value(json!({
+        "domain": "build",
+        "program": "cargo",
+        "args": ["test"],
+        "env": { "RUST_LOG": "info" },
+        "writableRoot": "/work",
+        "network": false
+    }))
+    .unwrap();
+    assert_eq!(
+        flat.env_policy,
+        EnvPolicy::InheritWithOverrides([("RUST_LOG".into(), "info".into())].into())
+    );
+    assert_eq!(
+        flat.write_boundary,
+        WriteBoundary::ConfinedRoot {
+            writable_root: "/work".into(),
+            allow_network: false,
+            allow_children: true,
+        }
+    );
+
+    let camel = decode_task_spec_value(json!({
+        "domain": "build",
+        "program": "cargo",
+        "envPolicy": { "mode": "inherit_with_overrides", "vars": { "A": "1" } },
+        "writeBoundary": {
+            "mode": "confined_root",
+            "writableRoot": "/work",
+            "allowNetwork": false
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        camel.write_boundary,
+        WriteBoundary::ConfinedRoot {
+            writable_root: "/work".into(),
+            allow_network: false,
+            allow_children: true,
+        }
+    );
+
+    // Misspelled security keys MUST be rejected, never downgraded to Unrestricted.
+    assert!(
+        decode_task_spec_value(json!({
+            "domain": "build",
+            "program": "cargo",
+            "writeBoundry": { "mode": "confined_root", "writable_root": "/work" }
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_task_spec_value(json!({
+            "domain": "build",
+            "program": "cargo",
+            "writeBoundary": {
+                "mode": "confined_root",
+                "writableRoot": "/work",
+                "allowNetwrok": false
+            }
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_task_spec_value(json!({
+            "domain": "build",
+            "program": "cargo",
+            "network": false
+        }))
+        .is_err()
+    );
+
+    // 2. Named policy preset + native JSON graph object over IPC (O-03).
+    let home = tempfile::tempdir().unwrap();
+    let mut server = LocalShimServer::start(home.path(), Duration::from_secs(30)).unwrap();
+    let client = LocalShimClient::connect(server.home()).unwrap();
+
+    let preset = client
+        .evaluate_policy("first_eligible", &["primary".into(), "backup".into()])
+        .unwrap();
+    assert_eq!(preset.channel, "primary");
+
+    let graph_obj = json!({
+        "version": 1,
+        "inputs": {
+            "condition": { "type": "text", "max_bytes": 256 },
+            "eligible": { "type": { "list": "text" }, "max_bytes": 2048 }
+        },
+        "nodes": {
+            "eligible": { "op": "input", "input": "eligible" },
+            "first": { "op": "first", "input": "eligible" }
+        },
+        "outputs": { "channel": "first" }
+    });
+    let native = client
+        .evaluate_graph_value(&graph_obj, "normal", &["alpha".into(), "beta".into()])
+        .unwrap();
+    assert_eq!(native.channel, "alpha");
+
+    server.shutdown();
+}

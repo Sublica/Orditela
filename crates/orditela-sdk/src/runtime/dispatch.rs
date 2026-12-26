@@ -144,9 +144,16 @@ impl Port<'_> {
         if answer.get("effect")?.as_str()? != self.effect {
             return None;
         }
+        let outcome_bytes = match (answer.get("outcome"), answer.get("outcome_json")) {
+            (Some(s), Some(j)) if !s.is_null() && !j.is_null() => return None,
+            (_, Some(json_val)) => serde_json::to_vec(json_val).ok()?,
+            (Some(Value::String(s)), None) => s.as_bytes().to_vec(),
+            (Some(Value::Null), None) | (None, None) => return None,
+            (Some(other), None) => serde_json::to_vec(other).ok()?,
+        };
         Some(Receipt {
             id: id.clone(),
-            outcome: answer.get("outcome")?.as_str()?.as_bytes().to_vec(),
+            outcome: outcome_bytes,
         })
     }
 }
@@ -276,4 +283,79 @@ pub(super) fn drive(
     )?;
     ensure(matches!(result, Disposition::Dispatched(_)), "denied")?;
     task.view()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_outcome_json_and_object_outcome_do_not_drop_to_in_doubt() {
+        let pin = Pin {
+            domain: "lab".into(),
+            run: 1,
+            kind: "call-tool".into(),
+            context: "ctx".into(),
+            channel: "a".into(),
+            plugin: "0".repeat(64),
+            epoch: 1,
+            generation: 1,
+            policy: 1,
+            payload: "{}".into(),
+            binding: "b1".into(),
+        };
+        let effect = "e".repeat(64);
+        let id = pin.id();
+
+        let mut ex1 =
+            |_: Value| Some(json!({"effect": effect, "outcome_json": {"ok": true, "n": 2}}));
+        let mut p1 = Port {
+            pin: pin.clone(),
+            effect: effect.clone(),
+            exchange: &mut ex1,
+        };
+        let r1 = p1.request("dispatch", &id).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&r1.outcome).unwrap(),
+            json!({"ok": true, "n": 2})
+        );
+
+        let mut ex2 = |_: Value| Some(json!({"effect": effect, "outcome": {"files": ["note.md"]}}));
+        let mut p2 = Port {
+            pin: pin.clone(),
+            effect: effect.clone(),
+            exchange: &mut ex2,
+        };
+        let r2 = p2.request("dispatch", &id).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&r2.outcome).unwrap(),
+            json!({"files": ["note.md"]})
+        );
+
+        let mut ex3 = |_: Value| Some(json!({"effect": effect, "outcome": null}));
+        let mut p3 = Port {
+            pin: pin.clone(),
+            effect: effect.clone(),
+            exchange: &mut ex3,
+        };
+        assert!(p3.request("dispatch", &id).is_none());
+
+        let mut ex4 =
+            |_: Value| Some(json!({"effect": effect, "outcome": "x", "outcome_json": {"y": 1}}));
+        let mut p4 = Port {
+            pin: pin.clone(),
+            effect: effect.clone(),
+            exchange: &mut ex4,
+        };
+        assert!(p4.request("dispatch", &id).is_none());
+
+        let mut ex5 = |_: Value| Some(json!({"effect": effect, "outcome_json": null}));
+        let mut p5 = Port {
+            pin,
+            effect: effect.clone(),
+            exchange: &mut ex5,
+        };
+        let r5 = p5.request("dispatch", &id).unwrap();
+        assert_eq!(r5.outcome, b"null");
+    }
 }

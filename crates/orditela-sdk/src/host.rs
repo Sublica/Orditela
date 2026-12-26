@@ -30,6 +30,7 @@ use orditela_evolution::{
 use orditela_sandbox::{Domain, Isolation, ResourceLimits};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -338,25 +339,290 @@ pub enum WriteBoundary {
     /// OS-enforced write confinement restricted to `writable_root` (Seatbelt on
     /// macOS, Landlock on Linux, AppContainer on Windows).
     ConfinedRoot {
+        #[serde(alias = "writableRoot")]
         writable_root: PathBuf,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "allowNetwork")]
         allow_network: bool,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "allowChildren")]
         allow_children: bool,
     },
     /// Copy-on-write snapshot of `workspace_root` confined to the cloned
     /// snapshot directory so the live workspace is never mutated in place.
     CowSnapshot {
+        #[serde(alias = "workspaceRoot")]
         workspace_root: PathBuf,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "allowNetwork")]
         allow_network: bool,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "allowChildren")]
         allow_children: bool,
     },
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn parse_string_map(value: Value, field: &str) -> Result<BTreeMap<String, String>, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("{field} must be a JSON object of string values"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("{field}.{k} must be a string"))?;
+        out.insert(k.clone(), s.to_owned());
+    }
+    Ok(out)
+}
+
+fn take_alias(
+    obj: &mut serde_json::Map<String, Value>,
+    canonical: &str,
+    aliases: &[&str],
+) -> Result<Option<Value>, String> {
+    let mut found: Option<(&str, Value)> = None;
+    if let Some(v) = obj.remove(canonical) {
+        found = Some((canonical, v));
+    }
+    for &alias in aliases {
+        if let Some(v) = obj.remove(alias) {
+            if let Some((prev, _)) = found {
+                return Err(format!(
+                    "conflicting aliases '{prev}' and '{alias}' for '{canonical}'"
+                ));
+            }
+            found = Some((alias, v));
+        }
+    }
+    Ok(found.map(|(_, v)| v))
+}
+
+fn decode_env_policy_strict(value: Value) -> Result<EnvPolicy, String> {
+    let mut obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "env_policy must be a JSON object".to_owned())?;
+    let mode = obj
+        .remove("mode")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| "env_policy.mode is required".to_owned())?;
+    let vars = obj.remove("vars");
+    if let Some(unknown) = obj.keys().next() {
+        return Err(format!("unknown env_policy field '{unknown}'"));
+    }
+    match mode.as_str() {
+        "inherit" => {
+            if vars.is_some() {
+                return Err("env_policy mode 'inherit' does not accept 'vars'".into());
+            }
+            Ok(EnvPolicy::Inherit)
+        }
+        "inherit_with_overrides" => Ok(EnvPolicy::InheritWithOverrides(parse_string_map(
+            vars.ok_or("env_policy mode 'inherit_with_overrides' requires 'vars'")?,
+            "env_policy.vars",
+        )?)),
+        "explicit_only" => Ok(EnvPolicy::ExplicitOnly(parse_string_map(
+            vars.ok_or("env_policy mode 'explicit_only' requires 'vars'")?,
+            "env_policy.vars",
+        )?)),
+        other => Err(format!("unknown env_policy mode '{other}'")),
+    }
+}
+
+fn decode_write_boundary_strict(value: Value) -> Result<WriteBoundary, String> {
+    let mut obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "write_boundary must be a JSON object".to_owned())?;
+    let mode = obj
+        .remove("mode")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| "write_boundary.mode is required".to_owned())?;
+    let writable_root = take_alias(&mut obj, "writable_root", &["writableRoot"])?;
+    let workspace_root = take_alias(&mut obj, "workspace_root", &["workspaceRoot"])?;
+    let allow_network = take_alias(&mut obj, "allow_network", &["allowNetwork", "network"])?;
+    let allow_children = take_alias(&mut obj, "allow_children", &["allowChildren"])?;
+    if let Some(unknown) = obj.keys().next() {
+        return Err(format!(
+            "unknown write_boundary field '{unknown}'; refusing to downgrade confinement"
+        ));
+    }
+    let parse_bool = |v: Option<Value>, field: &str| -> Result<bool, String> {
+        match v {
+            None => Ok(true),
+            Some(Value::Bool(b)) => Ok(b),
+            Some(_) => Err(format!("write_boundary.{field} must be a boolean")),
+        }
+    };
+    match mode.as_str() {
+        "unrestricted" => {
+            if writable_root.is_some()
+                || workspace_root.is_some()
+                || allow_network.is_some()
+                || allow_children.is_some()
+            {
+                return Err(
+                    "write_boundary mode 'unrestricted' does not accept confinement fields".into(),
+                );
+            }
+            Ok(WriteBoundary::Unrestricted)
+        }
+        "confined_root" => {
+            let root = writable_root
+                .and_then(|v| v.as_str().map(PathBuf::from))
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or("write_boundary mode 'confined_root' requires 'writable_root'")?;
+            if workspace_root.is_some() {
+                return Err(
+                    "write_boundary mode 'confined_root' does not accept 'workspace_root'".into(),
+                );
+            }
+            Ok(WriteBoundary::ConfinedRoot {
+                writable_root: root,
+                allow_network: parse_bool(allow_network, "allow_network")?,
+                allow_children: parse_bool(allow_children, "allow_children")?,
+            })
+        }
+        "cow_snapshot" => {
+            let root = workspace_root
+                .and_then(|v| v.as_str().map(PathBuf::from))
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or("write_boundary mode 'cow_snapshot' requires 'workspace_root'")?;
+            if writable_root.is_some() {
+                return Err(
+                    "write_boundary mode 'cow_snapshot' does not accept 'writable_root'".into(),
+                );
+            }
+            Ok(WriteBoundary::CowSnapshot {
+                workspace_root: root,
+                allow_network: parse_bool(allow_network, "allow_network")?,
+                allow_children: parse_bool(allow_children, "allow_children")?,
+            })
+        }
+        other => Err(format!("unknown write_boundary mode '{other}'")),
+    }
+}
+
+/// Strict agent-facing decoder for [`TaskSpec`] accepting both `snake_case` and
+/// `camelCase` spellings plus flat `{"env": ..., "writableRoot": ..., "network": false}`
+/// presets. Rejects unknown or colliding policy keys so typos can never silently
+/// downgrade confinement to `WriteBoundary::Unrestricted` or `allow_network: true`.
+pub fn decode_task_spec_value(value: Value) -> Result<TaskSpec, String> {
+    let mut obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "task spec must be a JSON object".to_owned())?;
+    let task_id: Option<String> = take_alias(&mut obj, "task_id", &["taskId"])?
+        .map(|v| serde_json::from_value(v).map_err(|e| format!("invalid task_id: {e}")))
+        .transpose()?
+        .flatten();
+    let domain = obj
+        .remove("domain")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "task spec requires non-empty 'domain'".to_owned())?;
+    let program = obj
+        .remove("program")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "task spec requires non-empty 'program'".to_owned())?;
+    let args = match obj.remove("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("invalid args: {e}"))?,
+    };
+    let cwd: Option<PathBuf> = match obj.remove("cwd") {
+        None | Some(Value::Null) => None,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("invalid cwd: {e}"))?,
+    };
+    let env_policy_raw = take_alias(&mut obj, "env_policy", &["envPolicy"])?;
+    let env_flat = obj.remove("env");
+    let env_policy = match (env_policy_raw, env_flat) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both 'env_policy' and flat 'env'".into());
+        }
+        (Some(v), None) => decode_env_policy_strict(v)?,
+        (None, Some(v)) => EnvPolicy::InheritWithOverrides(parse_string_map(v, "env")?),
+        (None, None) => EnvPolicy::Inherit,
+    };
+
+    let wb_raw = take_alias(&mut obj, "write_boundary", &["writeBoundary"])?;
+    let writable_root_flat = take_alias(&mut obj, "writable_root", &["writableRoot"])?;
+    let network_flat = take_alias(&mut obj, "network", &["allow_network", "allowNetwork"])?;
+    let allow_children_flat = take_alias(&mut obj, "allow_children", &["allowChildren"])?;
+    let write_boundary = match (wb_raw, writable_root_flat) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both 'write_boundary' and flat 'writableRoot'".into());
+        }
+        (Some(v), None) => {
+            if network_flat.is_some() || allow_children_flat.is_some() {
+                return Err(
+                    "specify network/allow_children inside 'write_boundary', not alongside it"
+                        .into(),
+                );
+            }
+            decode_write_boundary_strict(v)?
+        }
+        (None, Some(root_val)) => {
+            let root = root_val
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .ok_or("writableRoot must be a non-empty path string")?;
+            let allow_network = match network_flat {
+                None => true,
+                Some(Value::Bool(b)) => b,
+                Some(_) => return Err("network must be a boolean".into()),
+            };
+            let allow_children = match allow_children_flat {
+                None => true,
+                Some(Value::Bool(b)) => b,
+                Some(_) => return Err("allowChildren must be a boolean".into()),
+            };
+            WriteBoundary::ConfinedRoot {
+                writable_root: root,
+                allow_network,
+                allow_children,
+            }
+        }
+        (None, None) => {
+            if network_flat.is_some() || allow_children_flat.is_some() {
+                return Err("network/allowChildren requires writableRoot or write_boundary".into());
+            }
+            WriteBoundary::Unrestricted
+        }
+    };
+
+    let memory_limits: Option<MemoryLimits> =
+        take_alias(&mut obj, "memory_limits", &["memoryLimits"])?
+            .map(|v| serde_json::from_value(v).map_err(|e| format!("invalid memory_limits: {e}")))
+            .transpose()?
+            .flatten();
+    let supervision = match obj.remove("supervision") {
+        None | Some(Value::Null) => SupervisionPolicy::OneForOne,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("invalid supervision: {e}"))?,
+    };
+    let metadata = match obj.remove("metadata") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(v) => parse_string_map(v, "metadata")?,
+    };
+    if let Some(unknown) = obj.keys().next() {
+        return Err(format!(
+            "unknown task spec field '{unknown}'; refusing to silently ignore policy or task fields"
+        ));
+    }
+    Ok(TaskSpec {
+        task_id,
+        domain,
+        program,
+        args,
+        cwd,
+        env_policy,
+        write_boundary,
+        memory_limits,
+        supervision,
+        metadata,
+    })
 }
 
 /// Optional dynamic memory cap parameters attached to a task.

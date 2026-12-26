@@ -16,6 +16,31 @@ pub use orditela_evolution::{
     RECEIPT_VERSION, evaluate_evolution_decision, sha256_hex,
 };
 
+/// Resolve a named deterministic gate preset into concrete [`GateCommandSpec`]s.
+pub fn named_evolution_gates(name: &str) -> Option<Vec<GateCommandSpec>> {
+    match name {
+        "rust-locked" => Some(vec![GateCommandSpec::new(
+            "tests",
+            GateKind::Test,
+            "cargo",
+            ["test", "--locked"],
+        )]),
+        "rust-check" => Some(vec![GateCommandSpec::new(
+            "check",
+            GateKind::Build,
+            "cargo",
+            ["check", "--workspace"],
+        )]),
+        "rust-fmt" => Some(vec![GateCommandSpec::new(
+            "fmt",
+            GateKind::Custom,
+            "cargo",
+            ["fmt", "--all", "--", "--check"],
+        )]),
+        _ => None,
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runner {
     use std::collections::{BTreeMap, BTreeSet};

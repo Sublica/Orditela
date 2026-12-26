@@ -44,7 +44,47 @@ pub(super) struct Turn {
     pub resume: Option<String>,
     pub prompt: String,
     sources: BTreeMap<String, Option<String>>,
+    source_refs: BTreeMap<String, String>,
+    handoff_ref: String,
     confirm: Value,
+}
+
+fn extract_json_object(answer: &str) -> Result<Value, String> {
+    let trimmed = answer.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return value
+            .is_object()
+            .then_some(value)
+            .ok_or_else(|| "invalid_agent_response".into());
+    }
+    // Convenience: accept a single unambiguous fenced JSON block with no extra executable text.
+    let mut blocks = Vec::new();
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("```") {
+        let after_start = &rest[start + 3..];
+        let Some(nl) = after_start.find('\n') else {
+            return Err("invalid_agent_response".into());
+        };
+        let lang = after_start[..nl].trim();
+        let body_start = &after_start[nl + 1..];
+        let Some(end) = body_start.find("```") else {
+            return Err("invalid_agent_response".into());
+        };
+        if matches!(lang, "" | "json" | "JSON") {
+            blocks.push(body_start[..end].trim());
+        } else {
+            return Err("invalid_agent_response".into());
+        }
+        rest = &body_start[end + 3..];
+    }
+    if blocks.len() != 1 {
+        return Err("invalid_agent_response".into());
+    }
+    let value: Value = serde_json::from_str(blocks[0]).map_err(|_| "invalid_agent_response")?;
+    value
+        .is_object()
+        .then_some(value)
+        .ok_or_else(|| "invalid_agent_response".into())
 }
 
 fn progress(work: &Value, task: &Value) -> Result<Vec<Value>, String> {
@@ -92,6 +132,11 @@ impl Turn {
                 sources.insert(path.to_owned(), source(root, path)?);
             }
         }
+        let source_refs: BTreeMap<String, String> = sources
+            .keys()
+            .enumerate()
+            .map(|(idx, path)| ((idx + 1).to_string(), path.clone()))
+            .collect();
         let evidence: Vec<_> = sources
             .iter()
             .map(|(path, text)| {
@@ -143,8 +188,21 @@ impl Turn {
                 .collect(),
         );
         let phase = if ack { "ack" } else { "start" };
-        let context = json!({"phase":phase, "confirm":confirm, "otherActions":facts,
-            "sources":sources,"evidence":evidence});
+        let handoff_digest = digest(&json!({
+            "phase": phase,
+            "binding": binding,
+            "progress": confirm["progress"],
+        }));
+        let handoff_ref = format!("h-{}", &handoff_digest[..12]);
+        let context = json!({
+            "handoff": handoff_ref,
+            "phase": phase,
+            "confirm": confirm,
+            "otherActions": facts,
+            "sourceRefs": source_refs,
+            "sources": sources,
+            "evidence": evidence,
+        });
         let prompt = format!(
             concat!(
                 "You are the assigned agent. Use the current goal and requirements, not stale turns. ",
@@ -152,11 +210,12 @@ impl Turn {
                 "work or assume unresolved effects succeeded. No direct tools or writes. ",
                 "For ack, only review and summarize the handoff, prior results and remaining step. ",
                 "For start, perform that remaining step. Return only one JSON object with keys: ",
-                "phase (same string), confirm (copy the exact object), text (nonempty shareable summary), ",
-                "readback (object keyed by every source path; for each existing nonempty file give one ",
-                "verbatim nonblank line without its newline, empty string for whitespace-only, null for absent). ",
-                "On start only, if editing add proposal: {{path, baseSha256, content}} with the exact source ",
-                "digest (null for a new file) and full UTF-8 replacement. No Markdown fences.\n{}"
+                "handoff (the exact handoff token string), text (nonempty shareable summary), ",
+                "readback (object keyed by every sourceRef id such as \"1\" or source path; for each ",
+                "existing nonempty file give one verbatim nonblank line without its newline, empty string ",
+                "for whitespace-only, null for absent). On start only, if editing add either ",
+                "edit: {{source, replace, with}} (unique exact match against the tracked source) or ",
+                "proposal: {{path, baseSha256, content}} (legacy full-file form).\n{}"
             ),
             context
         );
@@ -165,26 +224,37 @@ impl Turn {
             resume,
             prompt,
             sources,
+            source_refs,
+            handoff_ref,
             confirm,
         })
     }
 
     pub fn receipt(&self, session: &str, model: &str, answer: &str) -> Result<Value, String> {
-        let response: Value = serde_json::from_str(answer).map_err(|_| "invalid_agent_response")?;
+        let response: Value = extract_json_object(answer)?;
         let phase = if self.resume.is_none() {
             "ack"
         } else {
             "start"
         };
-        if response["confirm"] != self.confirm || response["phase"] != phase {
+        let confirmed = if let Some(handoff) = response.get("handoff") {
+            handoff.as_str() == Some(self.handoff_ref.as_str())
+        } else {
+            response["confirm"] == self.confirm && response["phase"] == phase
+        };
+        if !confirmed {
             return Err("handoff_not_confirmed".into());
         }
         let reads = response["readback"].as_object().ok_or("missing_readback")?;
         if reads.len() != self.sources.len() {
             return Err("incomplete_readback".into());
         }
-        for (path, source) in &self.sources {
-            let value = reads.get(path).ok_or("missing_readback")?;
+        for (ref_id, path) in &self.source_refs {
+            let source = &self.sources[path];
+            let value = reads
+                .get(path)
+                .or_else(|| reads.get(ref_id))
+                .ok_or("missing_readback")?;
             let verified = match source {
                 None => value.is_null(),
                 Some(text) if text.trim().is_empty() => value == "",
@@ -200,7 +270,48 @@ impl Turn {
             "text":required(&response,"text")?, "binding":self.binding,
             "confirmedProgress":self.confirm["progress"],
             "evidence":self.binding["evidence"]});
-        if let Some(proposal) = response.get("proposal").filter(|p| !p.is_null()) {
+        let has_proposal = response.get("proposal").is_some_and(|p| !p.is_null());
+        let has_edit = response.get("edit").is_some_and(|e| !e.is_null());
+        if has_proposal && has_edit {
+            return Err("conflicting_proposal_and_edit".into());
+        }
+        if has_edit {
+            if phase != "start" {
+                return Err("invalid_proposal_binding".into());
+            }
+            let edit = response.get("edit").ok_or("invalid_edit")?;
+            let path = self.resolve_edit_source(edit)?;
+            let base = self
+                .sources
+                .get(&path)
+                .ok_or("proposal_out_of_scope")?
+                .as_deref()
+                .ok_or("source_missing_for_edit")?;
+            let replace = edit
+                .get("replace")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid_edit_replace")?;
+            let with = edit
+                .get("with")
+                .and_then(Value::as_str)
+                .filter(|s| !s.contains('\0'))
+                .ok_or("invalid_edit_with")?;
+            let mut matches = base.match_indices(replace);
+            if matches.next().is_none() {
+                return Err("edit_target_not_found".into());
+            }
+            if matches.next().is_some() {
+                return Err("edit_target_ambiguous".into());
+            }
+            let content = base.replacen(replace, with, 1);
+            if content.contains('\0') {
+                return Err("invalid_proposal_text".into());
+            }
+            let expected = json!(sha256(base.as_bytes()));
+            receipt["proposal"] = json!({"path":path,"baseSha256":expected,"content":content});
+        } else if has_proposal {
+            let proposal = response.get("proposal").ok_or("invalid_proposal_binding")?;
             let path = required(proposal, "path")?;
             let base = self.sources.get(path).ok_or("proposal_out_of_scope")?;
             let expected = json!(base.as_deref().map(|text| sha256(text.as_bytes())));
@@ -214,5 +325,251 @@ impl Turn {
             receipt["proposal"] = json!({"path":path,"baseSha256":expected,"content":content});
         }
         Ok(receipt)
+    }
+
+    fn resolve_edit_source(&self, edit: &Value) -> Result<String, String> {
+        if let Some(src) = edit.get("source") {
+            if let Some(idx) = src.as_u64() {
+                let key = idx.to_string();
+                return self
+                    .source_refs
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| "proposal_out_of_scope".into());
+            }
+            if let Some(s) = src.as_str() {
+                if let Some(path) = self.source_refs.get(s) {
+                    return Ok(path.clone());
+                }
+                if self.sources.contains_key(s) {
+                    return Ok(s.to_owned());
+                }
+                return Err("proposal_out_of_scope".into());
+            }
+        }
+        if let Some(path) = edit.get("path").and_then(Value::as_str) {
+            if self.sources.contains_key(path) {
+                return Ok(path.to_owned());
+            }
+            return Err("proposal_out_of_scope".into());
+        }
+        Err("invalid_edit_source".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_work(root: &Path, state: &str) -> (Value, String) {
+        let content = "alpha line\nbeta target\ngamma line\n";
+        std::fs::write(root.join("note.md"), content).unwrap();
+        let hash = sha256(content.as_bytes());
+        let evidence = json!([{"path": "note.md", "sha256": hash}]);
+        let mut confirm = json!({
+            "workId": "notes",
+            "id": "edit",
+            "generation": 1,
+            "epoch": 1,
+            "goal": "Update note",
+            "requirements": ["Keep alpha"],
+            "step": "Replace beta",
+            "dependsOn": [],
+        });
+        let mut binding = json!({
+            "workId": "notes",
+            "id": "edit",
+            "stepId": "edit",
+            "generation": 1,
+            "epoch": 1,
+            "assignmentRev": 1,
+            "agent": "codex",
+            "model": "default",
+            "goalHash": digest(&confirm),
+            "evidence": evidence,
+        });
+        binding["directoryKey"] = json!(digest(&binding));
+        confirm["progress"] = json!([]);
+        let work = json!({
+            "workId": "notes",
+            "generation": 1,
+            "epoch": 1,
+            "stopped": false,
+            "goal": "Update note",
+            "requirements": ["Keep alpha"],
+            "scope": ["note.md"],
+            "deliveries": [],
+            "history": [],
+            "actions": [{
+                "id": "edit",
+                "stepId": "edit",
+                "step": "Replace beta",
+                "generation": 1,
+                "epoch": 1,
+                "assignmentRev": 1,
+                "agent": "codex",
+                "model": "default",
+                "state": state,
+                "scope": ["note.md"],
+                "dependsOn": [],
+                "evidence": evidence,
+                "ack": {
+                    "session": "sess_1",
+                    "model": "default",
+                    "binding": binding,
+                }
+            }]
+        });
+        (work, hash)
+    }
+
+    #[test]
+    fn compact_handoff_and_edit_shorthand_produce_canonical_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, base_hash) = sample_work(dir.path(), "acknowledged");
+        let turn = Turn::new(&work, "edit", dir.path()).unwrap();
+
+        // Compact ack/start with handoff token, numeric source ref readback, and unique edit.
+        let answer = format!(
+            "```json\n{}\n```",
+            json!({
+                "handoff": turn.handoff_ref,
+                "text": "Replaced beta line.",
+                "readback": { "1": "alpha line" },
+                "edit": { "source": 1, "replace": "beta target", "with": "beta updated" }
+            })
+        );
+        let receipt = turn.receipt("sess_1", "default", &answer).unwrap();
+        assert_eq!(receipt["proposal"]["path"], "note.md");
+        assert_eq!(receipt["proposal"]["baseSha256"], base_hash);
+        assert_eq!(
+            receipt["proposal"]["content"],
+            "alpha line\nbeta updated\ngamma line\n"
+        );
+
+        // Wrong handoff token rejected.
+        let bad_handoff = json!({
+            "handoff": "h-000000000000",
+            "text": "Nope",
+            "readback": { "1": "alpha line" }
+        })
+        .to_string();
+        assert_eq!(
+            turn.receipt("sess_1", "default", &bad_handoff).unwrap_err(),
+            "handoff_not_confirmed"
+        );
+
+        // Ambiguous edit target rejected.
+        std::fs::write(dir.path().join("note.md"), "dup\ndup\n").unwrap();
+        let dup_hash = sha256(b"dup\ndup\n");
+        let mut work_dup = work.clone();
+        work_dup["actions"][0]["evidence"] = json!([{"path": "note.md", "sha256": dup_hash}]);
+        work_dup["actions"][0]["state"] = json!("assigned");
+        let ack_turn = Turn::new(&work_dup, "edit", dir.path()).unwrap();
+        let legacy_ack = json!({
+            "phase": "ack",
+            "confirm": ack_turn.confirm,
+            "text": "Legacy ack works",
+            "readback": { "note.md": "dup" }
+        })
+        .to_string();
+        assert!(ack_turn.receipt("sess_1", "default", &legacy_ack).is_ok());
+
+        // Edit not allowed on ack phase.
+        let ack_edit = json!({
+            "handoff": ack_turn.handoff_ref,
+            "text": "Should fail",
+            "readback": { "1": "dup" },
+            "edit": { "source": 1, "replace": "dup", "with": "one" }
+        })
+        .to_string();
+        assert_eq!(
+            ack_turn
+                .receipt("sess_1", "default", &ack_edit)
+                .unwrap_err(),
+            "invalid_proposal_binding"
+        );
+    }
+
+    #[test]
+    fn edit_rejects_ambiguous_or_missing_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "dup\ndup\n";
+        std::fs::write(dir.path().join("note.md"), content).unwrap();
+        let hash = sha256(content.as_bytes());
+        let evidence = json!([{"path": "note.md", "sha256": hash}]);
+        let mut confirm = json!({
+            "workId": "notes",
+            "id": "edit",
+            "generation": 1,
+            "epoch": 1,
+            "goal": "Update note",
+            "requirements": [],
+            "step": "Replace dup",
+            "dependsOn": [],
+        });
+        let mut binding = json!({
+            "workId": "notes",
+            "id": "edit",
+            "stepId": "edit",
+            "generation": 1,
+            "epoch": 1,
+            "assignmentRev": 1,
+            "agent": "codex",
+            "model": "default",
+            "goalHash": digest(&confirm),
+            "evidence": evidence,
+        });
+        binding["directoryKey"] = json!(digest(&binding));
+        confirm["progress"] = json!([]);
+        let work = json!({
+            "workId": "notes",
+            "generation": 1,
+            "epoch": 1,
+            "stopped": false,
+            "goal": "Update note",
+            "requirements": [],
+            "scope": ["note.md"],
+            "deliveries": [],
+            "history": [],
+            "actions": [{
+                "id": "edit",
+                "stepId": "edit",
+                "step": "Replace dup",
+                "generation": 1,
+                "epoch": 1,
+                "assignmentRev": 1,
+                "agent": "codex",
+                "model": "default",
+                "state": "acknowledged",
+                "scope": ["note.md"],
+                "dependsOn": [],
+                "evidence": evidence,
+                "ack": { "session": "sess_1", "model": "default", "binding": binding }
+            }]
+        });
+        let turn = Turn::new(&work, "edit", dir.path()).unwrap();
+        let ambig = json!({
+            "handoff": turn.handoff_ref,
+            "text": "Ambiguous",
+            "readback": { "1": "dup" },
+            "edit": { "source": 1, "replace": "dup", "with": "one" }
+        })
+        .to_string();
+        assert_eq!(
+            turn.receipt("sess_1", "default", &ambig).unwrap_err(),
+            "edit_target_ambiguous"
+        );
+        let missing = json!({
+            "handoff": turn.handoff_ref,
+            "text": "Missing",
+            "readback": { "1": "dup" },
+            "edit": { "source": 1, "replace": "absent", "with": "one" }
+        })
+        .to_string();
+        assert_eq!(
+            turn.receipt("sess_1", "default", &missing).unwrap_err(),
+            "edit_target_not_found"
+        );
     }
 }

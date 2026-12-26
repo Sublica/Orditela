@@ -276,7 +276,16 @@ fn received(owner: &mut Owner, index: usize, pin: &Value, outcome: Option<Value>
             }
             return owner.work.close(index, State::Stopped, "turn_closed");
         }
-        return owner.work.close(index, State::Failed, "turn_failed");
+        let code = receipt["code"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+            .unwrap_or("turn_failed");
+        return owner.work.close(index, State::Failed, code);
     }
     if owner.work.finish(index, receipt).is_err() {
         owner
@@ -702,7 +711,14 @@ pub(super) fn dispatch(dir: &Path, input: &Value, ack: bool) -> Result<Value> {
             let mut result = result.unwrap_or_else(|reason| {
                 let cancelled =
                     matches!(reason.as_str(), "agent_stopped" | "revoked_before_launch");
-                json!({"failed":true,"cancellationObserved":cancelled,
+                let code = (!reason.is_empty()
+                    && reason.len() <= 64
+                    && reason
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+                .then_some(reason.as_str())
+                .unwrap_or("turn_failed");
+                json!({"failed":true,"code":code,"retryable":false,"cancellationObserved":cancelled,
                 "stopped":cancelled && cleanup.is_none()})
             });
             result["_supervision"] = control;
