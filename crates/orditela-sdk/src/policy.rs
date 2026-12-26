@@ -23,6 +23,17 @@ pub use orditela_policy_eval::{
 };
 pub use orditela_policy_ir::{Graph, Value};
 
+/// Built-in deterministic routing graph presets so callers do not need to
+/// double-serialize policy IR JSON for common selection strategies.
+pub fn named_graph_preset_json(name: &str) -> Option<&'static str> {
+    match name {
+        "first_eligible" => Some(
+            r#"{"version":1,"inputs":{"condition":{"type":"text","max_bytes":256},"eligible":{"type":{"list":"text"},"max_bytes":2048}},"nodes":{"eligible":{"op":"input","input":"eligible"},"first":{"op":"first","input":"eligible"}},"outputs":{"channel":"first"}}"#,
+        ),
+        _ => None,
+    }
+}
+
 /// Unified deterministic decision returned by either a `GraphPolicy` or
 /// `WasmPolicy` hook.
 #[derive(Clone, Debug, Eq, PartialEq)]

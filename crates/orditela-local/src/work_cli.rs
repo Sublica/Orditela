@@ -566,6 +566,15 @@ fn run(dir: &Path, op: &str, input: &Value) -> Result<Value> {
             owner.work.assign(assignment(input)?, false)?;
             owner.save()?;
         }
+        "stop-all" => {
+            check(
+                input.get("id").is_none() && input.get("actionId").is_none(),
+                "ambiguous_stop_all_target",
+            )?;
+            owner.work.revise("stop", input)?;
+            owner.save()?;
+            dispatch::cancel(dir, &mut owner)?;
+        }
         "stop" | "resume" | "revise" | "retarget" | "reassign" => {
             owner.work.revise(op, input)?;
             owner.save()?;
@@ -575,26 +584,88 @@ fn run(dir: &Path, op: &str, input: &Value) -> Result<Value> {
     }
     if matches!(
         op,
-        "lookup" | "commit" | "stop" | "revise" | "retarget" | "reassign"
+        "lookup" | "commit" | "stop" | "stop-all" | "revise" | "retarget" | "reassign"
     ) {
         owner.settle(dir)?;
     }
     owner.work.view()
 }
 
-pub fn command(dir: &Path, op: &str) -> Result<()> {
-    let input = if op == "status" {
-        json!({})
+pub fn command_with_args(dir: &Path, op: &str, flags: &[&str]) -> Result<()> {
+    let input = if flags.is_empty() {
+        if op == "status" {
+            json!({})
+        } else {
+            let mut buf = Vec::new();
+            io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|_| "unreadable_request")?;
+            serde_json::from_slice(&buf).map_err(|_| "invalid_json")?
+        }
     } else {
-        let mut buf = Vec::new();
-        io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|_| "unreadable_request")?;
-        serde_json::from_slice(&buf).map_err(|_| "invalid_json")?
+        parse_work_flags(op, flags)?
     };
     check(input.is_object(), "invalid_request")?;
     println!("{}", run(dir, op, &input)?);
     Ok(())
+}
+
+fn parse_work_flags(op: &str, flags: &[&str]) -> Result<Value> {
+    let mut map = serde_json::Map::new();
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i];
+        match flag {
+            "--id" => {
+                let v = flags.get(i + 1).ok_or("missing_flag_value")?;
+                map.insert("id".into(), Value::String((*v).to_owned()));
+                i += 2;
+            }
+            "--epoch" => {
+                let v = flags
+                    .get(i + 1)
+                    .ok_or("missing_flag_value")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid_epoch")?;
+                map.insert("epoch".into(), json!(v));
+                i += 2;
+            }
+            "--allow-host-environment" => {
+                map.insert("allowHostEnvironment".into(), Value::Bool(true));
+                i += 1;
+            }
+            "--path" => {
+                let v = flags.get(i + 1).ok_or("missing_flag_value")?;
+                map.insert("path".into(), Value::String((*v).to_owned()));
+                i += 2;
+            }
+            "--sha256" => {
+                let v = flags.get(i + 1).ok_or("missing_flag_value")?;
+                map.insert("sha256".into(), Value::String((*v).to_owned()));
+                i += 2;
+            }
+            "--authorize-publication" => {
+                map.insert("authorizePublication".into(), Value::Bool(true));
+                i += 1;
+            }
+            "--phase" => {
+                let v = flags.get(i + 1).ok_or("missing_flag_value")?;
+                map.insert("phase".into(), Value::String((*v).to_owned()));
+                i += 2;
+            }
+            "--include-proposal" => {
+                map.insert("includeProposal".into(), Value::Bool(true));
+                i += 1;
+            }
+            _ => return Err(format!("unknown work flag '{flag}' for '{op}'")),
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+#[allow(dead_code)]
+pub fn command(dir: &Path, op: &str) -> Result<()> {
+    command_with_args(dir, op, &[])
 }
 
 #[cfg(test)]

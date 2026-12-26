@@ -40,14 +40,15 @@ use sha2::{Digest, Sha256};
 
 use crate::evolution::{
     EvolutionPromoteRequest, EvolutionReceipt, EvolutionRequest, HumanApprovalToken, KernelSink,
-    run_evolution_pipeline,
+    named_evolution_gates, run_evolution_pipeline,
 };
 use crate::host::{
     EffectIdWire, EffectState, EnvPolicy, HostError, LocalKernel, SupervisionEvent,
     SupervisionEventKind, TaskSnapshot, TaskSpec, TaskState, WakeConditionWire, YieldReasonWire,
-    ensure_private_dir, now_unix_ms, spawn_supervised_process,
+    decode_task_spec_value, ensure_private_dir, now_unix_ms, spawn_supervised_process,
 };
 use crate::layerfs::{GcPolicy, LayerStore};
+use crate::policy::named_graph_preset_json;
 
 /// Environment variable selecting the Orditela local runtime home directory.
 pub const ORDITELA_HOME_ENV: &str = "ORDITELA_HOME";
@@ -952,20 +953,51 @@ fn dispatch_rpc(
         "policy.evaluate" => {
             #[derive(Deserialize)]
             struct EvalParams {
-                graph_json: String,
-                condition: String,
+                #[serde(default)]
+                policy: Option<String>,
+                #[serde(default)]
+                graph: Option<Value>,
+                #[serde(default)]
+                graph_json: Option<String>,
+                #[serde(default)]
+                condition: Option<String>,
                 eligible: Vec<String>,
             }
             let p: EvalParams =
                 serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
+            let count = usize::from(p.policy.is_some())
+                + usize::from(p.graph.is_some())
+                + usize::from(p.graph_json.is_some());
+            if count != 1 {
+                return Err((
+                    -32602,
+                    "policy.evaluate requires exactly one of 'policy', 'graph', or 'graph_json'"
+                        .to_owned(),
+                ));
+            }
+            let (resolved_json, default_condition) = if let Some(name) = p.policy.as_deref() {
+                let preset = named_graph_preset_json(name)
+                    .ok_or_else(|| (-32602, format!("unknown policy preset '{name}'")))?;
+                (preset.to_owned(), "normal")
+            } else if let Some(graph_val) = p.graph {
+                if !graph_val.is_object() {
+                    return Err((-32602, "'graph' must be a JSON object".to_owned()));
+                }
+                let canonical = serde_json::to_string(&graph_val)
+                    .map_err(|e| (-32602, format!("invalid graph object: {e}")))?;
+                (canonical, "normal")
+            } else {
+                (p.graph_json.unwrap_or_default(), "")
+            };
+            let condition = p.condition.unwrap_or_else(|| default_condition.to_owned());
             let policy = state
                 .policy_cache
                 .lock()
                 .unwrap()
-                .get_or_admit(&p.graph_json)
+                .get_or_admit(&resolved_json)
                 .map_err(|e| (-32002, e))?;
             let (channel, decision) = policy
-                .select_with_decision(&p.condition, &p.eligible)
+                .select_with_decision(&condition, &p.eligible)
                 .map_err(|e| (-32002, e.to_string()))?;
             let result = PolicyEvalResult {
                 channel,
@@ -1027,7 +1059,54 @@ fn handle_evolution(
         caller_env: Option<Vec<(String, String)>>,
     }
 
-    let (mut promote_req, caller_env) = if promote {
+    let (mut promote_req, caller_env) = if let Some(obj) = params.as_object()
+        && obj.contains_key("workspace")
+        && !obj.contains_key("request")
+        && !obj.contains_key("promote")
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CompactEvolutionParams {
+            workspace: PathBuf,
+            branch: String,
+            checks: String,
+            #[serde(default)]
+            commit: Option<bool>,
+            #[serde(default)]
+            commit_message: Option<String>,
+            #[serde(default)]
+            trigger_shim_drain: bool,
+            #[serde(default)]
+            caller_env: Option<Vec<(String, String)>>,
+        }
+        let cp: CompactEvolutionParams =
+            serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
+        let gates = named_evolution_gates(&cp.checks).ok_or_else(|| {
+            (
+                -32602,
+                format!("unknown evolution checks preset '{}'", cp.checks),
+            )
+        })?;
+        let commit_changes = if promote {
+            cp.commit.ok_or_else(|| {
+                (
+                    -32602,
+                    "compact evolution.promote requires explicit boolean 'commit'".to_owned(),
+                )
+            })?
+        } else {
+            false
+        };
+        (
+            EvolutionPromoteRequest {
+                request: EvolutionRequest::new(cp.workspace, cp.branch, gates),
+                commit_changes,
+                commit_message: cp.commit_message,
+                trigger_shim_drain: cp.trigger_shim_drain,
+            },
+            cp.caller_env,
+        )
+    } else if promote {
         let p: PromoteRpcParams =
             serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
         (p.promote, p.caller_env)
@@ -1136,17 +1215,38 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
             "shim is draining and not accepting new tasks".to_owned(),
         ));
     }
-    #[derive(Deserialize)]
-    struct SubmitParams {
-        spec: TaskSpec,
-        #[serde(default)]
-        caller_env: Option<Vec<(String, String)>>,
-    }
-    let p: SubmitParams = serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
+    let (spec, caller_env): (TaskSpec, Option<Vec<(String, String)>>) = match params {
+        Value::Object(mut obj) if obj.contains_key("spec") => {
+            let spec_val = obj.remove("spec").unwrap_or(Value::Null);
+            let caller_env = obj
+                .remove("caller_env")
+                .map(|v| serde_json::from_value(v).map_err(|e| (-32602, e.to_string())))
+                .transpose()?;
+            if let Some(unknown) = obj.keys().next() {
+                return Err((-32602, format!("unknown task.submit param '{unknown}'")));
+            }
+            let spec = decode_task_spec_value(spec_val).map_err(|e| (-32602, e))?;
+            (spec, caller_env)
+        }
+        Value::Object(mut obj) => {
+            let caller_env = obj
+                .remove("caller_env")
+                .map(|v| serde_json::from_value(v).map_err(|e| (-32602, e.to_string())))
+                .transpose()?;
+            let spec = decode_task_spec_value(Value::Object(obj)).map_err(|e| (-32602, e))?;
+            (spec, caller_env)
+        }
+        _ => {
+            return Err((
+                -32602,
+                "task.submit params must be a JSON object".to_owned(),
+            ));
+        }
+    };
     let snap = {
         let mut kernel = state.kernel.lock().unwrap();
         kernel
-            .admit_task_unchecked(p.spec.clone())
+            .admit_task_unchecked(spec.clone())
             .map_err(|e| (-32001, e.to_string()))?
     };
     let task_id = snap.task_id.clone();
@@ -1156,31 +1256,29 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
         return Ok(json!({ "task": snap }));
     }
 
-    let mut spawned =
-        spawn_supervised_process(&state.home, &task_id, &p.spec, p.caller_env.as_deref()).map_err(
-            |err| {
-                let mut kernel = state.kernel.lock().unwrap();
-                let _ = kernel.update_task_runtime(&task_id, TaskState::Failed, None, None, None);
-                if let Ok(ev) = kernel.append_event(
-                    &task_id,
-                    SupervisionEventKind::Stderr {
-                        bytes: err.to_string().into_bytes(),
-                    },
-                ) {
-                    state.notify_event(ev.seq);
-                }
-                if let Ok(ev) = kernel.append_event(
-                    &task_id,
-                    SupervisionEventKind::Exited {
-                        code: None,
-                        state: TaskState::Failed,
-                    },
-                ) {
-                    state.notify_event(ev.seq);
-                }
-                (-32003, err.to_string())
-            },
-        )?;
+    let mut spawned = spawn_supervised_process(&state.home, &task_id, &spec, caller_env.as_deref())
+        .map_err(|err| {
+            let mut kernel = state.kernel.lock().unwrap();
+            let _ = kernel.update_task_runtime(&task_id, TaskState::Failed, None, None, None);
+            if let Ok(ev) = kernel.append_event(
+                &task_id,
+                SupervisionEventKind::Stderr {
+                    bytes: err.to_string().into_bytes(),
+                },
+            ) {
+                state.notify_event(ev.seq);
+            }
+            if let Ok(ev) = kernel.append_event(
+                &task_id,
+                SupervisionEventKind::Exited {
+                    code: None,
+                    state: TaskState::Failed,
+                },
+            ) {
+                state.notify_event(ev.seq);
+            }
+            (-32003, err.to_string())
+        })?;
 
     let pid = spawned.pid();
     let cow_ws = spawned.cow_workspace().map(Path::to_path_buf);
@@ -1217,12 +1315,7 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
     let bg_state = state.clone();
     let bg_task_id = task_id.clone();
     let has_cow = cow_ws.is_some();
-    let retain_cow = p
-        .spec
-        .metadata
-        .get("orditela.cow.retain")
-        .map(String::as_str)
-        == Some("true");
+    let retain_cow = spec.metadata.get("orditela.cow.retain").map(String::as_str) == Some("true");
 
     thread::spawn(move || {
         let out_thread = stdout_pipe
@@ -1661,6 +1754,38 @@ impl LocalShimClient {
             "policy.evaluate",
             json!({
                 "graph_json": graph_json,
+                "condition": condition,
+                "eligible": eligible,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|e| IpcError::Protocol(e.to_string()))
+    }
+
+    pub fn evaluate_policy(
+        &self,
+        policy: &str,
+        eligible: &[String],
+    ) -> Result<PolicyEvalResult, IpcError> {
+        let value = self.call(
+            "policy.evaluate",
+            json!({
+                "policy": policy,
+                "eligible": eligible,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|e| IpcError::Protocol(e.to_string()))
+    }
+
+    pub fn evaluate_graph_value(
+        &self,
+        graph: &Value,
+        condition: &str,
+        eligible: &[String],
+    ) -> Result<PolicyEvalResult, IpcError> {
+        let value = self.call(
+            "policy.evaluate",
+            json!({
+                "graph": graph,
                 "condition": condition,
                 "eligible": eligible,
             }),

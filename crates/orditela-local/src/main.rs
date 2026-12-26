@@ -202,7 +202,9 @@ fn run() -> CliResult<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         ["integrity", args @ ..] => integrity_cli::command(args)?,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        ["work", dir, action] => work_cli::command(Path::new(dir), action)?,
+        ["work", dir, action, flags @ ..] => {
+            work_cli::command_with_args(Path::new(dir), action, flags)?
+        }
         ["__demo_fixture", role @ ("writer" | "reviewer")] => demo::fixture(role)?,
         ["demo"] => {
             let temp = tempfile::tempdir()?;
