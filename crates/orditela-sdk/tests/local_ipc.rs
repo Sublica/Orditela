@@ -250,3 +250,64 @@ fn detached_shim_auto_starts_reattaches_and_drains_on_idle() {
     std::thread::sleep(Duration::from_millis(150));
     assert!(LocalShimClient::connect(home.path()).is_err());
 }
+
+#[test]
+fn terminal_task_with_over_256_events_drains_completely_without_truncation() {
+    use orditela_sdk::host::{LocalKernel, rights};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut server = LocalShimServer::start(home.path(), Duration::from_secs(60)).unwrap();
+    let client = LocalShimClient::connect(server.home()).unwrap();
+
+    // Populate a terminal task with >300 persisted supervision events directly
+    // in the shared WAL ledger (>1 page of 256 events).
+    let expected_events = 320usize;
+    let task_id = {
+        let mut kernel = LocalKernel::open(server.home()).unwrap();
+        let cap = kernel.mint_root_cap(rights::ALL, None);
+        let snap = kernel
+            .admit_task(
+                &cap,
+                TaskSpec::command("many-events", "/usr/bin/true", Vec::<String>::new()),
+            )
+            .unwrap();
+        for ordinal in 1..=(expected_events as i64) {
+            kernel.reserve_effect(&cap, &snap.task_id, ordinal).unwrap();
+        }
+        let stopped = kernel.cancel_task(&cap, &snap.task_id).unwrap();
+        assert_eq!(stopped.state, TaskState::Stopped);
+        snap.task_id
+    };
+
+    // Bounded poll page 1 (256 events) must report `done: false` because
+    // trailing events remain past `next_cursor`.
+    let page1 = client.poll_events(Some(&task_id), 0, 256).unwrap();
+    assert_eq!(page1.events.len(), 256);
+    assert!(
+        !page1.done,
+        "poll_events must not report done while next_cursor < last_seq"
+    );
+    let page2 = client
+        .poll_events(Some(&task_id), page1.next_cursor, 256)
+        .unwrap();
+    assert!(page2.done, "final drained page must report done: true");
+    assert_eq!(page1.events.len() + page2.events.len(), expected_events + 2);
+
+    // Streaming `wait_task` (`task.stream`) must drain every event across
+    // multiple 256-event pages up to `snap.last_seq` with zero truncation.
+    let mut streamed_seqs = Vec::new();
+    let (done_snap, final_cursor) = client
+        .wait_task(&task_id, 0, |ev| {
+            streamed_seqs.push(ev.seq);
+        })
+        .unwrap();
+    assert_eq!(done_snap.state, TaskState::Stopped);
+    assert_eq!(streamed_seqs.len(), expected_events + 2);
+    assert_eq!(final_cursor, done_snap.last_seq);
+    assert!(
+        streamed_seqs.windows(2).all(|w| w[0] < w[1]),
+        "streamed event sequence numbers must be strictly monotonic"
+    );
+
+    server.shutdown();
+}

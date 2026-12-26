@@ -24,6 +24,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use orditela_core::{
     Authority, ContinuationToken, EffectId, Fence, Rights, Supervision, WakeCondition, YieldReason,
 };
+use orditela_evolution::{
+    ApprovalAuthority, ApprovalRejection, BranchTier, HumanApprovalToken, PromotionStatus,
+};
 use orditela_sandbox::{Domain, Isolation, ResourceLimits};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -43,6 +46,10 @@ pub mod rights {
     pub const CONTROL_TASK: Rights = Rights(1 << 3);
     /// Permission to evaluate or register policy hooks.
     pub const EVALUATE_POLICY: Rights = Rights(1 << 4);
+    /// Permission to run isolated autonomous self-evolution evaluations/promotions.
+    pub const EVOLVE_CANDIDATE: Rights = Rights(1 << 5);
+    /// Explicit human release-approval authority for protected branches.
+    pub const APPROVE_RELEASE: Rights = Rights(1 << 6);
     /// All host rights combined.
     pub const ALL: Rights = Rights::ALL;
 }
@@ -675,6 +682,49 @@ pub enum SupervisionEventKind {
         channel: String,
         steps: u64,
     },
+    EvolutionStarted {
+        evolution_id: String,
+        branch: String,
+        branch_tier: BranchTier,
+        changed_paths_count: usize,
+    },
+    EvolutionBoundaryChecked {
+        evolution_id: String,
+        frozen_ok: bool,
+        violations_count: usize,
+    },
+    EvolutionWorkspacePrepared {
+        evolution_id: String,
+        boundary_mode: String,
+        candidate_sha256: String,
+    },
+    EvolutionGateStarted {
+        evolution_id: String,
+        gate_name: String,
+        gate_index: usize,
+        gate_total: usize,
+    },
+    EvolutionGateFinished {
+        evolution_id: String,
+        gate_name: String,
+        passed: bool,
+        exit_code: Option<i32>,
+        stdout_sha256: String,
+        stderr_sha256: String,
+        duration_ms: u64,
+    },
+    EvolutionVerdictReached {
+        evolution_id: String,
+        status: PromotionStatus,
+        candidate_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_oid: Option<String>,
+        reload_recommended: bool,
+    },
+    EvolutionReloadScheduled {
+        evolution_id: String,
+        draining: bool,
+    },
     Exited {
         code: Option<i32>,
         state: TaskState,
@@ -743,6 +793,10 @@ CREATE TABLE IF NOT EXISTS events (
     kind_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_task_seq ON events(task_id, seq);
+CREATE TABLE IF NOT EXISTS revoked_approvals (
+    token_sha256 TEXT PRIMARY KEY,
+    revoked_at_ms INTEGER NOT NULL
+);
 ";
 
 /// Single-ledger in-process local kernel over `$ORDITELA_HOME/kernel.sqlite`.
@@ -822,6 +876,122 @@ impl LocalKernel {
 
     pub fn verify_cap(&self, cap: &CapId, required: Rights) -> Result<(), HostError> {
         self.broker.verify(cap, required)
+    }
+
+    pub(crate) fn approval_authority(&mut self) -> Result<ApprovalAuthority, HostError> {
+        if let Some(existing_b64) = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='evolution_approval_key'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let secret = BASE64
+                .decode(&existing_b64)
+                .map_err(|e| HostError::Storage(e.to_string()))?;
+            return ApprovalAuthority::new(secret).map_err(|e| HostError::Storage(e.to_string()));
+        }
+
+        let mut secret = Vec::with_capacity(32);
+        secret.extend_from_slice(Uuid::new_v4().as_bytes());
+        secret.extend_from_slice(Uuid::new_v4().as_bytes());
+        let encoded = BASE64.encode(&secret);
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES('evolution_approval_key', ?1)
+             ON CONFLICT(key) DO NOTHING",
+            params![&encoded],
+        )?;
+        // Re-read in case another opener initialized the key concurrently.
+        let stored_b64: String = self.conn.query_row(
+            "SELECT value FROM meta WHERE key='evolution_approval_key'",
+            [],
+            |row| row.get(0),
+        )?;
+        let stored = BASE64
+            .decode(&stored_b64)
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        ApprovalAuthority::new(stored).map_err(|e| HostError::Storage(e.to_string()))
+    }
+
+    /// Mint an explicit human release-approval token bound to `(branch,
+    /// candidate_sha256)`, authorized by a live `CapId` holding
+    /// [`rights::APPROVE_RELEASE`].
+    pub fn issue_release_approval(
+        &mut self,
+        cap: &CapId,
+        approver: &str,
+        branch: &str,
+        candidate_sha256: &str,
+    ) -> Result<HumanApprovalToken, HostError> {
+        self.broker.verify(cap, rights::APPROVE_RELEASE)?;
+        let cap_ref = format!("cap:{}:{}", cap.slot(), cap.generation());
+        let authority = self.approval_authority()?;
+        authority
+            .issue(approver, branch, candidate_sha256, Some(cap_ref))
+            .map_err(|e| HostError::InvalidInput(e.to_string()))
+    }
+
+    /// Mint an operator-level human release-approval token directly against
+    /// this home directory's persistent approval key.
+    pub fn issue_operator_release_approval(
+        &mut self,
+        approver: &str,
+        branch: &str,
+        candidate_sha256: &str,
+    ) -> Result<HumanApprovalToken, HostError> {
+        let authority = self.approval_authority()?;
+        authority
+            .issue(approver, branch, candidate_sha256, None)
+            .map_err(|e| HostError::InvalidInput(e.to_string()))
+    }
+
+    /// Permanently revoke a previously issued human release-approval token.
+    pub fn revoke_release_approval(&mut self, token_sha256: &str) -> Result<(), HostError> {
+        if token_sha256.trim().is_empty() {
+            return Err(HostError::InvalidInput(
+                "token_sha256 must not be empty".into(),
+            ));
+        }
+        let now = now_unix_ms() as i64;
+        self.conn.execute(
+            "INSERT INTO revoked_approvals(token_sha256, revoked_at_ms) VALUES(?1, ?2)
+             ON CONFLICT(token_sha256) DO NOTHING",
+            params![token_sha256, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_release_approval(
+        &mut self,
+        token: &HumanApprovalToken,
+        expected_branch: &str,
+        expected_candidate_sha256: &str,
+        approval_cap: Option<&CapId>,
+    ) -> Result<(), ApprovalRejection> {
+        let revoked: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM revoked_approvals WHERE token_sha256=?1",
+                params![&token.token_sha256],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+        if revoked {
+            return Err(ApprovalRejection::Revoked);
+        }
+        if let Some(cap) = approval_cap
+            && self.broker.verify(cap, rights::APPROVE_RELEASE).is_err()
+        {
+            return Err(ApprovalRejection::Revoked);
+        }
+        let Ok(authority) = self.approval_authority() else {
+            return Err(ApprovalRejection::InvalidSignature);
+        };
+        authority.verify(token, expected_branch, expected_candidate_sha256)
     }
 
     /// Admit a task durably into the single WAL ledger.
@@ -1642,7 +1812,7 @@ impl SpawnedProcess {
 
 /// Clone `src` into `dst` using APFS copy-on-write when available, falling back
 /// to a recursive file copy so the snapshot never shares mutable state.
-fn clone_cow_tree(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn clone_cow_tree(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }

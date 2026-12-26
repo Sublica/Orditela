@@ -11,6 +11,7 @@ pub mod agent;
 pub mod capability;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod coordination;
+pub mod evolution;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod host;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
