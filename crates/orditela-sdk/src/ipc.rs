@@ -22,7 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -218,6 +218,7 @@ struct DaemonState {
     idle_timeout_ms: u64,
     kernel: Mutex<LocalKernel>,
     active_runs: Mutex<BTreeMap<String, ActiveRun>>,
+    in_flight_rpcs: AtomicUsize,
     draining: AtomicBool,
     shutdown: AtomicBool,
     last_activity_ms: AtomicU64,
@@ -396,6 +397,7 @@ fn bind_server(
         idle_timeout_ms: u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX),
         kernel: Mutex::new(kernel),
         active_runs: Mutex::new(BTreeMap::new()),
+        in_flight_rpcs: AtomicUsize::new(0),
         draining: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(now_unix_ms()),
@@ -422,15 +424,16 @@ fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Ar
                     break;
                 }
                 let active = state.active_count();
+                let in_flight = state.in_flight_rpcs.load(Ordering::SeqCst);
                 let draining = state.draining.load(Ordering::SeqCst);
-                if draining && active == 0 {
+                if draining && active == 0 && in_flight == 0 {
                     state.shutdown.store(true, Ordering::SeqCst);
                     drop(guard);
                     state.event_notify.notify_waiters();
                     let _ = UnixStream::connect(&sock);
                     break;
                 }
-                if active > 0 || state.idle_timeout_ms == 0 {
+                if active > 0 || in_flight > 0 || state.idle_timeout_ms == 0 {
                     guard = state.watchdog_cv.wait(guard).unwrap();
                     continue;
                 }
@@ -468,7 +471,44 @@ fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Ar
         }
     }
 
+    // Wait briefly for any in-flight RPC response (such as `evolution.promote`
+    // or `shim.drain`) to flush to the peer before unlinking the socket and
+    // returning from `serve_blocking`.
+    {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut guard = state.watchdog_mu.lock().unwrap();
+        while state.in_flight_rpcs.load(Ordering::SeqCst) > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_guard, timeout) = state.watchdog_cv.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
     let _ = fs::remove_file(&sock_path);
+}
+
+struct InFlightRpcGuard<'a> {
+    state: &'a DaemonState,
+}
+
+impl<'a> InFlightRpcGuard<'a> {
+    fn enter(state: &'a DaemonState) -> Self {
+        state.in_flight_rpcs.fetch_add(1, Ordering::SeqCst);
+        Self { state }
+    }
+}
+
+impl Drop for InFlightRpcGuard<'_> {
+    fn drop(&mut self) {
+        if self.state.in_flight_rpcs.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.state.notify_watchdog();
+        }
+    }
 }
 
 fn write_json_line(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
@@ -537,16 +577,28 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                     handle_stream(&mut writer, req.id, req.params, &state);
                     continue;
                 }
-                match dispatch_rpc(&req.method, req.params, &state) {
-                    Ok(result) => {
-                        if send_ok(&mut writer, req.id, result).is_err() {
-                            break;
-                        }
+                {
+                    let rpc_guard = InFlightRpcGuard::enter(&state);
+                    let write_res = match dispatch_rpc(&req.method, req.params, &state) {
+                        Ok(result) => send_ok(&mut writer, req.id, result),
+                        Err((code, msg)) => send_err(&mut writer, req.id, code, msg),
+                    };
+                    if write_res.is_err() {
+                        break;
                     }
-                    Err((code, msg)) => {
-                        if send_err(&mut writer, req.id, code, msg).is_err() {
-                            break;
-                        }
+                    if state.draining.load(Ordering::SeqCst) && state.active_count() == 0 {
+                        // Flush is already complete inside `send_ok`/`send_err`.
+                        // Half-close write and wait briefly for peer EOF so the
+                        // client finishes reading the JSON-RPC response line
+                        // before the watchdog tears down the daemon process.
+                        let _ = writer.shutdown(std::net::Shutdown::Write);
+                        let _ = reader
+                            .get_ref()
+                            .set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut drain_buf = [0u8; 64];
+                        let _ = reader.read(&mut drain_buf);
+                        drop(rpc_guard);
+                        break;
                     }
                 }
             }
@@ -810,9 +862,6 @@ fn dispatch_rpc(
                 }
             }
             let active_tasks = state.active_count();
-            if active_tasks == 0 {
-                state.shutdown.store(true, Ordering::SeqCst);
-            }
             state.notify_all_waiters();
             let status = DrainStatus {
                 draining: true,
