@@ -34,7 +34,12 @@ use orditela_evolution::GraphPolicy;
 use orditela_policy_eval::Budget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
+use crate::evolution::{
+    EvolutionPromoteRequest, EvolutionReceipt, EvolutionRequest, HumanApprovalToken, KernelSink,
+    run_evolution_pipeline,
+};
 use crate::host::{
     EffectIdWire, EffectState, EnvPolicy, HostError, LocalKernel, SupervisionEvent,
     SupervisionEventKind, TaskSnapshot, TaskSpec, TaskState, WakeConditionWire, YieldReasonWire,
@@ -216,8 +221,10 @@ struct DaemonState {
     draining: AtomicBool,
     shutdown: AtomicBool,
     last_activity_ms: AtomicU64,
-    event_cv: Condvar,
-    event_seq: Mutex<u64>,
+    event_seq: AtomicU64,
+    event_notify: Notify,
+    watchdog_mu: Mutex<()>,
+    watchdog_cv: Condvar,
 }
 
 impl DaemonState {
@@ -226,11 +233,18 @@ impl DaemonState {
     }
 
     fn notify_event(&self, seq: u64) {
-        let mut guard = self.event_seq.lock().unwrap();
-        if seq > *guard {
-            *guard = seq;
-        }
-        self.event_cv.notify_all();
+        let _ = self.event_seq.fetch_max(seq, Ordering::SeqCst);
+        self.event_notify.notify_waiters();
+    }
+
+    fn notify_watchdog(&self) {
+        let _guard = self.watchdog_mu.lock().unwrap();
+        self.watchdog_cv.notify_all();
+    }
+
+    fn notify_all_waiters(&self) {
+        self.event_notify.notify_waiters();
+        self.notify_watchdog();
     }
 
     fn active_count(&self) -> usize {
@@ -299,10 +313,29 @@ impl LocalShimServer {
         self.generation
     }
 
+    /// Mint a verifiable human release-approval token bound to `(branch,
+    /// candidate_sha256)` using this server's persistent `$ORDITELA_HOME`
+    /// approval authority.
+    pub fn issue_release_approval(
+        &self,
+        approver: &str,
+        branch: &str,
+        candidate_sha256: &str,
+    ) -> Result<HumanApprovalToken, IpcError> {
+        let mut kernel = self.state.kernel.lock().unwrap();
+        Ok(kernel.issue_operator_release_approval(approver, branch, candidate_sha256)?)
+    }
+
+    /// Permanently revoke a previously issued human release-approval token.
+    pub fn revoke_release_approval(&self, token_sha256: &str) -> Result<(), IpcError> {
+        let mut kernel = self.state.kernel.lock().unwrap();
+        Ok(kernel.revoke_release_approval(token_sha256)?)
+    }
+
     pub fn shutdown(&mut self) {
         self.state.draining.store(true, Ordering::SeqCst);
         self.state.shutdown.store(true, Ordering::SeqCst);
-        self.state.event_cv.notify_all();
+        self.state.notify_all_waiters();
         let _ = UnixStream::connect(self.home.join(SOCKET_NAME));
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
@@ -366,8 +399,10 @@ fn bind_server(
         draining: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(now_unix_ms()),
-        event_cv: Condvar::new(),
-        event_seq: Mutex::new(0),
+        event_seq: AtomicU64::new(0),
+        event_notify: Notify::new(),
+        watchdog_mu: Mutex::new(()),
+        watchdog_cv: Condvar::new(),
     });
 
     Ok((home, lock_file, listener, state))
@@ -375,29 +410,43 @@ fn bind_server(
 
 fn run_accept_loop(home: PathBuf, _lock: File, listener: UnixListener, state: Arc<DaemonState>) {
     let sock_path = home.join(SOCKET_NAME);
-    // Watchdog for graceful idle drain and explicit drain completion.
+    // Event-driven watchdog for graceful idle drain and explicit drain completion
+    // (zero periodic spin while active tasks run or when idle timeout is disabled).
     {
         let state = state.clone();
         let sock = sock_path.clone();
         thread::spawn(move || {
+            let mut guard = state.watchdog_mu.lock().unwrap();
             loop {
-                thread::sleep(Duration::from_millis(50));
                 if state.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 let active = state.active_count();
                 let draining = state.draining.load(Ordering::SeqCst);
-                let idle_exceeded = state.idle_timeout_ms > 0
-                    && active == 0
-                    && now_unix_ms().saturating_sub(state.last_activity_ms.load(Ordering::SeqCst))
-                        >= state.idle_timeout_ms;
-                if (draining && active == 0) || idle_exceeded {
-                    state.draining.store(true, Ordering::SeqCst);
+                if draining && active == 0 {
                     state.shutdown.store(true, Ordering::SeqCst);
-                    state.event_cv.notify_all();
+                    drop(guard);
+                    state.event_notify.notify_waiters();
                     let _ = UnixStream::connect(&sock);
                     break;
                 }
+                if active > 0 || state.idle_timeout_ms == 0 {
+                    guard = state.watchdog_cv.wait(guard).unwrap();
+                    continue;
+                }
+                let elapsed =
+                    now_unix_ms().saturating_sub(state.last_activity_ms.load(Ordering::SeqCst));
+                if elapsed >= state.idle_timeout_ms {
+                    state.draining.store(true, Ordering::SeqCst);
+                    state.shutdown.store(true, Ordering::SeqCst);
+                    drop(guard);
+                    state.event_notify.notify_waiters();
+                    let _ = UnixStream::connect(&sock);
+                    break;
+                }
+                let remaining = Duration::from_millis(state.idle_timeout_ms - elapsed);
+                let (next_guard, _) = state.watchdog_cv.wait_timeout(guard, remaining).unwrap();
+                guard = next_guard;
             }
         });
     }
@@ -512,8 +561,17 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
         return;
     };
     let mut cursor = params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+        let _ = send_err(writer, id, -32603, "failed to initialize stream runtime");
+        return;
+    };
 
     loop {
+        // Arm the Notify waiter BEFORE reading the ledger so no supervision
+        // event or completion notification can be missed between query and wait.
+        let mut notified = Box::pin(state.event_notify.notified());
+        notified.as_mut().enable();
+
         let (events, snap) = {
             let kernel = state.kernel.lock().unwrap();
             let events = match kernel.events_since(Some(task_id), cursor, 256) {
@@ -545,6 +603,12 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
             }
         }
 
+        // Keep draining until every persisted event up to `snap.last_seq` has
+        // been delivered, preventing trailing truncation on >256-event tasks.
+        if cursor < snap.last_seq || !events.is_empty() {
+            continue;
+        }
+
         let still_active = state.active_runs.lock().unwrap().contains_key(task_id);
         if (snap.state.is_terminal() || snap.state == TaskState::Yielded) && !still_active {
             let _ = send_ok(
@@ -569,10 +633,9 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
             return;
         }
 
-        let guard = state.event_seq.lock().unwrap();
-        let _ = state
-            .event_cv
-            .wait_timeout(guard, Duration::from_millis(50));
+        // Park with zero CPU / zero SQLite polling until the next event, task
+        // state transition, or daemon shutdown fires `event_notify`.
+        rt.block_on(notified);
     }
 }
 
@@ -612,9 +675,10 @@ fn dispatch_rpc(
             let done = if let Some(tid) = task_id {
                 let still_active = state.active_runs.lock().unwrap().contains_key(tid);
                 !still_active
-                    && kernel
-                        .task_snapshot(tid)
-                        .is_ok_and(|s| s.state.is_terminal() || s.state == TaskState::Yielded)
+                    && kernel.task_snapshot(tid).is_ok_and(|s| {
+                        (s.state.is_terminal() || s.state == TaskState::Yielded)
+                            && next_cursor >= s.last_seq
+                    })
             } else {
                 false
             };
@@ -731,6 +795,8 @@ fn dispatch_rpc(
             };
             serde_json::to_value(result).map_err(|e| (-32603, e.to_string()))
         }
+        "evolution.evaluate" => handle_evolution(params, state, false),
+        "evolution.promote" => handle_evolution(params, state, true),
         "shim.drain" => {
             let force = params
                 .get("force")
@@ -746,8 +812,8 @@ fn dispatch_rpc(
             let active_tasks = state.active_count();
             if active_tasks == 0 {
                 state.shutdown.store(true, Ordering::SeqCst);
-                state.event_cv.notify_all();
             }
+            state.notify_all_waiters();
             let status = DrainStatus {
                 draining: true,
                 active_tasks,
@@ -756,6 +822,134 @@ fn dispatch_rpc(
         }
         _ => Err((-32601, format!("unknown method '{method}'"))),
     }
+}
+
+fn handle_evolution(
+    params: Value,
+    state: &Arc<DaemonState>,
+    promote: bool,
+) -> Result<Value, (i32, String)> {
+    if state.draining.load(Ordering::SeqCst) {
+        return Err((
+            -32010,
+            "shim is draining and not accepting new evolution requests".to_owned(),
+        ));
+    }
+
+    #[derive(Deserialize)]
+    struct EvalRpcParams {
+        request: EvolutionRequest,
+        #[serde(default)]
+        caller_env: Option<Vec<(String, String)>>,
+    }
+
+    #[derive(Deserialize)]
+    struct PromoteRpcParams {
+        promote: EvolutionPromoteRequest,
+        #[serde(default)]
+        caller_env: Option<Vec<(String, String)>>,
+    }
+
+    let (mut promote_req, caller_env) = if promote {
+        let p: PromoteRpcParams =
+            serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
+        (p.promote, p.caller_env)
+    } else {
+        let p: EvalRpcParams =
+            serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
+        (
+            EvolutionPromoteRequest {
+                request: p.request,
+                commit_changes: false,
+                commit_message: None,
+                trigger_shim_drain: false,
+            },
+            p.caller_env,
+        )
+    };
+
+    let evo_id = promote_req
+        .request
+        .evolution_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| format!("evo-{}", uuid::Uuid::new_v4()));
+    promote_req.request.evolution_id = Some(evo_id.clone());
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state
+        .active_runs
+        .lock()
+        .unwrap()
+        .insert(evo_id.clone(), ActiveRun { cancel_flag });
+
+    struct DaemonKernelSink<'a> {
+        state: &'a DaemonState,
+    }
+
+    impl KernelSink for DaemonKernelSink<'_> {
+        fn with_kernel<R>(
+            &mut self,
+            f: impl FnOnce(&mut LocalKernel) -> Result<R, HostError>,
+        ) -> Result<R, HostError> {
+            let mut kernel = self.state.kernel.lock().unwrap();
+            f(&mut kernel)
+        }
+
+        fn notify_seq(&mut self, seq: u64) {
+            self.state.touch();
+            self.state.notify_event(seq);
+        }
+    }
+
+    let trigger_drain = promote && promote_req.trigger_shim_drain;
+    let mut sink = DaemonKernelSink { state };
+    let result = run_evolution_pipeline(
+        &mut sink,
+        &state.home,
+        promote_req,
+        promote,
+        None,
+        caller_env.as_deref(),
+    );
+
+    let receipt = match result {
+        Ok(mut receipt) => {
+            if trigger_drain && receipt.verdict.is_promotable() {
+                state.draining.store(true, Ordering::SeqCst);
+                let mut kernel = state.kernel.lock().unwrap();
+                if let Ok(ev) = kernel.append_event(
+                    &evo_id,
+                    SupervisionEventKind::EvolutionReloadScheduled {
+                        evolution_id: evo_id.clone(),
+                        draining: true,
+                    },
+                ) {
+                    drop(kernel);
+                    state.notify_event(ev.seq);
+                }
+                let mut kernel = state.kernel.lock().unwrap();
+                if let Ok(ev) = kernel.append_event(&evo_id, SupervisionEventKind::Draining) {
+                    drop(kernel);
+                    state.notify_event(ev.seq);
+                }
+                let commit_oid = receipt.commit_oid.clone();
+                receipt = receipt.with_promotion_outcome(commit_oid, true);
+            }
+            receipt
+        }
+        Err(err) => {
+            state.active_runs.lock().unwrap().remove(&evo_id);
+            state.touch();
+            state.notify_all_waiters();
+            return Err((-32005, err.to_string()));
+        }
+    };
+
+    state.active_runs.lock().unwrap().remove(&evo_id);
+    state.touch();
+    state.notify_all_waiters();
+    Ok(json!({ "receipt": receipt }))
 }
 
 fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32, String)> {
@@ -907,7 +1101,7 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
         }
         bg_state.active_runs.lock().unwrap().remove(&bg_task_id);
         bg_state.touch();
-        bg_state.event_cv.notify_all();
+        bg_state.notify_all_waiters();
     });
 
     Ok(json!({ "task": running_snap }))
@@ -1222,6 +1416,51 @@ impl LocalShimClient {
             }),
         )?;
         serde_json::from_value(value).map_err(|e| IpcError::Protocol(e.to_string()))
+    }
+
+    /// Evaluate a candidate workspace through the Three-Tier Self-Evolution
+    /// Guard over `shim.sock` (`evolution.evaluate`), automatically inheriting
+    /// the caller's real toolchain environment when `env_policy` is `Inherit`
+    /// or `InheritWithOverrides`.
+    pub fn evaluate_evolution(
+        &self,
+        request: EvolutionRequest,
+    ) -> Result<EvolutionReceipt, IpcError> {
+        let caller_env = match &request.env_policy {
+            EnvPolicy::Inherit | EnvPolicy::InheritWithOverrides(_) => Some(capture_caller_env()),
+            EnvPolicy::ExplicitOnly(_) => None,
+        };
+        let value = self.call(
+            "evolution.evaluate",
+            json!({
+                "request": request,
+                "caller_env": caller_env,
+            }),
+        )?;
+        serde_json::from_value(value["receipt"].clone())
+            .map_err(|e| IpcError::Protocol(e.to_string()))
+    }
+
+    /// Evaluate and — only when permitted by the Three-Tier Guard — promote a
+    /// candidate onto `target_branch` and optionally schedule graceful shim
+    /// drain/reload over `shim.sock` (`evolution.promote`).
+    pub fn promote_evolution(
+        &self,
+        promote: EvolutionPromoteRequest,
+    ) -> Result<EvolutionReceipt, IpcError> {
+        let caller_env = match &promote.request.env_policy {
+            EnvPolicy::Inherit | EnvPolicy::InheritWithOverrides(_) => Some(capture_caller_env()),
+            EnvPolicy::ExplicitOnly(_) => None,
+        };
+        let value = self.call(
+            "evolution.promote",
+            json!({
+                "promote": promote,
+                "caller_env": caller_env,
+            }),
+        )?;
+        serde_json::from_value(value["receipt"].clone())
+            .map_err(|e| IpcError::Protocol(e.to_string()))
     }
 
     pub fn drain(&self, force: bool) -> Result<DrainStatus, IpcError> {

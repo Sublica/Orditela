@@ -8,9 +8,14 @@
 use std::fmt;
 
 pub use orditela_evolution::{
-    Case, Grant, GraphPolicy, GraphPolicyError, Head, Metrics, Observation, Outcome, Policy,
-    Proposal, Proposer, Report, Run, Trial, WasmBudget, WasmDecision, WasmPolicy, WasmPolicyError,
-    approve, evaluate, hash_condition,
+    ApprovalAuthority, ApprovalRejection, BranchPolicy, BranchTier, Case, DEFAULT_DEV_EXACT_REFS,
+    DEFAULT_DEV_PREFIXES, DEFAULT_FROZEN_KERNEL_PREFIXES, EvolutionDecisionInput, EvolutionPolicy,
+    EvolutionReceipt, EvolutionVerdict, FrozenPathPolicy, FrozenPathViolation, GateCheckRecord,
+    GateCommandSpec, GateError, GateKind, Grant, GraphPolicy, GraphPolicyError, Head,
+    HumanApprovalToken, Metrics, Observation, Outcome, PathViolationReason, Policy,
+    PromotionStatus, Proposal, Proposer, RECEIPT_VERSION, Report, Run, Trial, WasmBudget,
+    WasmDecision, WasmPolicy, WasmPolicyError, approve, evaluate, evaluate_evolution_decision,
+    hash_condition, sha256_hex,
 };
 pub use orditela_policy_eval::{
     AdmissionError, AdmittedGraph, Budget, Decision, Diagnostic, EvaluationError, Snapshot,

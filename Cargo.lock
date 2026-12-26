@@ -1064,6 +1064,7 @@ version = "0.1.0"
 dependencies = [
  "orditela-policy-eval",
  "orditela-policy-ir",
+ "serde",
  "sha2",
  "wasmi",
 ]
