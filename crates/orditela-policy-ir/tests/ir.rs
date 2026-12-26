@@ -41,6 +41,17 @@ fn json_round_trip_preserves_graph() {
 }
 
 #[test]
+fn value_json_rejects_unknown_fields_at_every_nesting_level() {
+    for source in [
+        r#"{"type":"text","value":"abc","extra":true}"#,
+        r#"{"type":"list","value":[{"type":"int","value":1,"extra":true}]}"#,
+        r#"{"type":"record","value":{"nested":{"type":"bool","value":true,"extra":true}}}"#,
+    ] {
+        assert!(serde_json::from_str::<Value>(source).is_err());
+    }
+}
+
+#[test]
 fn logical_memory_uses_fixed_platform_neutral_units() {
     assert_eq!(Value::Bool(true).logical_memory(), 8);
     assert_eq!(Value::Int(1).logical_memory(), 16);

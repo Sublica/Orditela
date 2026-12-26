@@ -40,7 +40,12 @@ pub enum Type {
 
 /// A deterministic scalar or immutable composite value.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum Value {
     Null,
     Bool(bool),
