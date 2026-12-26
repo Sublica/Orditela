@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 mod evaluate;
 pub mod graph;
 mod propose;
+pub mod wasm;
 
 pub use evaluate::{Case, Grant, Head, Report, Run, Trial, approve, evaluate};
 pub use graph::{GraphPolicy, GraphPolicyError};
 pub use propose::{Observation, Proposal, Proposer};
+pub use wasm::{WasmBudget, WasmDecision, WasmPolicy, WasmPolicyError, hash_condition};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Policy {

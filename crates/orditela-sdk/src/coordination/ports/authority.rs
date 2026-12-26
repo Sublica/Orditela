@@ -191,8 +191,14 @@ fn checked_connection(path: &Path, id: &str) -> Result<Connection> {
         database_id(path).as_deref().ok() == Some(id),
         "claim_database_mismatch",
     )?;
+    let parent = path
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .ok_or("lease_unavailable")?;
+    let name = path.file_name().ok_or("lease_unavailable")?;
+    let resolved = parent.join(name);
     let db = Connection::open_with_flags(
-        path,
+        &resolved,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "lease_unavailable")?;
@@ -358,6 +364,7 @@ mod tests {
         let copied_dir = copied_state.path().join("coordination");
         fs::create_dir(&copied_dir).unwrap();
         mode(&copied_dir, 0o700);
+        let copied_dir = copied_dir.canonicalize().unwrap();
         let copied_db = copied_dir.join("claims.sqlite");
         for suffix in ["", "-wal", "-shm"] {
             let name = format!("claims.sqlite{suffix}");

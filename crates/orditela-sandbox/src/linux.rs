@@ -65,9 +65,14 @@ impl Linux {
     /// degraded spawn.
     pub fn detect() -> Result<Self, Refusal> {
         if let Ok(exe) = std::env::current_exe() {
-            let sibling = exe.with_file_name("orditela-zygote");
-            if sibling.is_file() {
-                return Self::at(sibling).usable();
+            let mut cursor = exe.parent();
+            for _ in 0..6 {
+                let Some(dir) = cursor else { break };
+                let candidate = dir.join("orditela-zygote");
+                if candidate.is_file() {
+                    return Self::at(candidate).usable();
+                }
+                cursor = dir.parent();
             }
         }
         if let Some(path) = std::env::var_os("PATH") {
@@ -261,8 +266,22 @@ impl Adapter for Linux {
     fn wrap(&self, spec: Isolation, domain: &Domain, command: &Command) -> Command {
         let mut confined = Command::new(&self.zygote);
         confined.args(Self::confiner_args(spec, domain, command));
+        if let Some(dir) = command.get_current_dir() {
+            confined.current_dir(dir);
+        }
         if spec.scrub_env {
             confined.env_clear();
+        } else {
+            for (key, value) in command.get_envs() {
+                match value {
+                    Some(val) => {
+                        confined.env(key, val);
+                    }
+                    None => {
+                        confined.env_remove(key);
+                    }
+                }
+            }
         }
         for (key, value) in domain.env() {
             confined.env(key, value);
