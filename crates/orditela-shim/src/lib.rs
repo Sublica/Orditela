@@ -59,12 +59,22 @@ impl Descriptor {
     /// is bound so a discoverable descriptor always resolves to a
     /// listening shim.
     pub fn register(dir: &Path, id: &str, pid: u32, socket: &Path) -> io::Result<Self> {
+        let recorded = if socket.is_relative() {
+            socket.strip_prefix(dir).unwrap_or(socket)
+        } else {
+            socket
+        };
+        let resolved = if recorded.is_relative() {
+            dir.join(recorded)
+        } else {
+            recorded.to_path_buf()
+        };
         let descriptor = Descriptor {
             id: id.to_owned(),
             pid,
-            socket: socket.to_path_buf(),
+            socket: resolved,
         };
-        let body = format!("pid {pid}\nsocket {}\n", socket.display());
+        let body = format!("pid {pid}\nsocket {}\n", recorded.display());
         fs::write(Self::file(dir, id), body)?;
         Ok(descriptor)
     }
@@ -170,6 +180,11 @@ pub fn discover(dir: &Path) -> Vec<Descriptor> {
             }
         }
         if let (Some(pid), Some(socket)) = (pid, socket) {
+            let socket = if socket.is_relative() {
+                dir.join(socket)
+            } else {
+                socket
+            };
             found.push(Descriptor {
                 id: path
                     .file_stem()
@@ -334,12 +349,34 @@ impl Wal {
         Ok((Wal { file }, events))
     }
 
-    /// Persist one event before it is broadcast.
+    /// Persist one event before it is broadcast. Control/effect milestones
+    /// (`InDoubt`, `Settled`, `Finished`) issue `sync_data()` immediately;
+    /// bulk `Output` ticks flush without forcing a per-line fsync.
     pub fn append(&mut self, event: &Event) -> io::Result<()> {
-        self.file
-            .write_all(encode_event(event).as_bytes())
-            .and_then(|()| self.file.write_all(b"\n"))
-            .and_then(|()| self.file.sync_data())
+        self.file.write_all(encode_event(event).as_bytes())?;
+        self.file.write_all(b"\n")?;
+        if event.kind != EventKind::Output {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Replay events strictly after `last_seq` directly from `dir/events.wal`
+    /// on disk (used when a reattaching client's cursor predates the bounded
+    /// in-memory ring buffer).
+    pub fn read_since(dir: &Path, last_seq: u64) -> io::Result<Vec<Event>> {
+        let file = File::open(dir.join(EVENT_WAL))?;
+        let reader = BufReader::new(file);
+        let mut events = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if let Some(event) = decode_event(&line)
+                && event.seq > last_seq
+            {
+                events.push(event);
+            }
+        }
+        Ok(events)
     }
 }
 

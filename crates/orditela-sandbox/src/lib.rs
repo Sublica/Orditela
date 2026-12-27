@@ -8,11 +8,13 @@
 //! A writable domain has exactly one participant owner ([`Registry`]):
 //! two participants of one project with different authority never share
 //! a writable domain or its credential environment.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -20,6 +22,7 @@ mod linux;
 pub mod manifest;
 mod memory;
 mod standby;
+mod sys;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
@@ -36,6 +39,7 @@ pub use memory::{
     windows_job_query_args, windows_job_terminate_args, windows_resource_args,
 };
 pub use standby::{Standby, Worker};
+pub use sys::clone_file;
 #[cfg(windows)]
 pub use windows::AppContainer;
 
@@ -119,6 +123,7 @@ impl std::error::Error for Refusal {}
 #[derive(Clone, Debug)]
 pub struct Domain {
     writable_root: Option<PathBuf>,
+    extra_writable_roots: Vec<PathBuf>,
     env: BTreeMap<String, String>,
 }
 
@@ -130,25 +135,29 @@ impl Domain {
         root: impl AsRef<Path>,
         env: BTreeMap<String, String>,
     ) -> Result<Self, Refusal> {
-        let canonical = std::fs::canonicalize(root.as_ref()).map_err(|_| Refusal::Domain)?;
-        if !canonical.is_dir() {
-            return Err(Refusal::Domain);
-        }
-        // A confinement profile cannot express a path carrying a quote.
-        match canonical.to_str() {
-            Some(path) if !path.contains('"') => {}
-            _ => return Err(Refusal::Domain),
-        }
+        let canonical = canonicalize_writable_dir(root.as_ref())?;
         Ok(Self {
             writable_root: Some(canonical),
+            extra_writable_roots: Vec::new(),
             env,
         })
+    }
+
+    /// Grant an additional OS-confined writable directory (such as a shared
+    /// keyed build cache directory) alongside the primary writable root.
+    pub fn with_extra_writable_root(mut self, root: impl AsRef<Path>) -> Result<Self, Refusal> {
+        let canonical = canonicalize_writable_dir(root.as_ref())?;
+        if !self.extra_writable_roots.contains(&canonical) {
+            self.extra_writable_roots.push(canonical);
+        }
+        Ok(self)
     }
 
     /// A read-only domain: nothing writable, no credential environment.
     pub fn read_only() -> Self {
         Self {
             writable_root: None,
+            extra_writable_roots: Vec::new(),
             env: BTreeMap::new(),
         }
     }
@@ -158,9 +167,45 @@ impl Domain {
         self.writable_root.as_deref()
     }
 
+    /// Additional explicitly authorized writable roots (e.g. keyed warm build caches).
+    pub fn extra_writable_roots(&self) -> &[PathBuf] {
+        &self.extra_writable_roots
+    }
+
     /// The exact environment the confined child may see.
     pub fn env(&self) -> &BTreeMap<String, String> {
         &self.env
+    }
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
+fn canonicalize_writable_dir(root: &Path) -> Result<PathBuf, Refusal> {
+    let canonical =
+        strip_verbatim_prefix(std::fs::canonicalize(root).map_err(|_| Refusal::Domain)?);
+    if !canonical.is_dir() {
+        return Err(Refusal::Domain);
+    }
+    // A confinement profile cannot express a path carrying a quote.
+    match canonical.to_str() {
+        Some(path) if !path.contains('"') => Ok(canonical),
+        _ => Err(Refusal::Domain),
     }
 }
 
@@ -317,8 +362,14 @@ impl Seatbelt {
             (true, Some(root)) => {
                 let root = root.to_str().unwrap_or_default();
                 profile.push_str(&format!(
-                    "(allow file-write* (literal \"/dev/null\")(subpath \"{root}\"))"
+                    "(allow file-write* (literal \"/dev/null\")(subpath \"{root}\")"
                 ));
+                for extra in domain.extra_writable_roots() {
+                    if let Some(extra_str) = extra.to_str() {
+                        profile.push_str(&format!("(subpath \"{extra_str}\")"));
+                    }
+                }
+                profile.push(')');
             }
             (true, None) => {
                 profile.push_str("(allow file-write* (literal \"/dev/null\"))");
@@ -341,17 +392,14 @@ impl Seatbelt {
 
 fn detect_darwin_guard() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("orditela-darwin-guard");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-        // Cargo integration-test executables live in target/<profile>/deps
-        // while helper binaries live one directory above them.
-        if let Some(parent) = exe.parent().and_then(|deps| deps.parent()) {
-            let sibling = parent.join("orditela-darwin-guard");
-            if sibling.is_file() {
-                return Some(sibling);
+        let mut cursor = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cursor else { break };
+            let candidate = dir.join("orditela-darwin-guard");
+            if candidate.is_file() {
+                return Some(candidate);
             }
+            cursor = dir.parent();
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -365,36 +413,89 @@ fn detect_darwin_guard() -> Option<PathBuf> {
     None
 }
 
+type FileStamp = (PathBuf, u64, Option<SystemTime>);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SeatbeltProfileCacheKey {
+    binary: FileStamp,
+    fs_scoped: bool,
+    net_deny: bool,
+    no_children: bool,
+    has_writable_root: bool,
+    has_extra_writable_roots: bool,
+}
+
+fn guard_probe_cache() -> &'static Mutex<BTreeMap<FileStamp, bool>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<FileStamp, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn seatbelt_probe_cache() -> &'static Mutex<BTreeMap<SeatbeltProfileCacheKey, bool>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<SeatbeltProfileCacheKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 impl Seatbelt {
     fn probe_guard(&self) -> Result<(), Refusal> {
         let guard = self.guard.as_ref().ok_or(Refusal::Unavailable)?;
-        let output = Command::new(guard)
-            .arg("--probe")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| Refusal::Unavailable)?;
-        if !output.status.success() {
-            return Err(Refusal::Unavailable);
+        let stamp = file_stamp(guard).ok_or(Refusal::Unavailable)?;
+        if let Some(&cached) = guard_probe_cache().lock().unwrap().get(&stamp) {
+            return if cached {
+                Ok(())
+            } else {
+                Err(Refusal::Unavailable)
+            };
         }
-        let text = String::from_utf8(output.stdout).map_err(|_| Refusal::Unavailable)?;
-        for primitive in ["rusage", "process_tree", "host_memory"] {
-            if !text
-                .lines()
-                .any(|line| line.trim() == format!("{primitive}=ok"))
-            {
-                return Err(Refusal::Unavailable);
+        let ok = (|| {
+            let output = Command::new(guard)
+                .arg("--probe")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return Some(false);
             }
+            let text = String::from_utf8(output.stdout).ok()?;
+            for primitive in ["rusage", "process_tree", "host_memory"] {
+                if !text
+                    .lines()
+                    .any(|line| line.trim() == format!("{primitive}=ok"))
+                {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        })()
+        .unwrap_or(false);
+        let mut cache = guard_probe_cache().lock().unwrap();
+        if cache.len() >= 32 {
+            cache.clear();
         }
-        Ok(())
+        cache.insert(stamp, ok);
+        if ok {
+            Ok(())
+        } else {
+            Err(Refusal::Unavailable)
+        }
     }
 }
 
 impl Adapter for Seatbelt {
     /// Verify the binary exists and compile-probe the exact profile this
-    /// placement would run under. Seatbelt enforces every declared
-    /// dimension or refuses — there is no partial confinement.
+    /// placement would run under (cached once per `(binary_stamp, profile_shape)`
+    /// so repeated placements do not spawn probe subprocesses). Seatbelt
+    /// enforces every declared dimension or refuses — there is no partial
+    /// confinement.
     fn enforces(&self, spec: Isolation, domain: &Domain) -> Result<(), Refusal> {
         spec.resources.validate().map_err(Refusal::ResourceLimits)?;
         if spec.resources.requires_enforcement() {
@@ -408,20 +509,40 @@ impl Adapter for Seatbelt {
             }
             self.probe_guard()?;
         }
-        if !self.binary.is_file() {
-            return Err(Refusal::Unavailable);
+        let stamp = file_stamp(&self.binary).ok_or(Refusal::Unavailable)?;
+        let cache_key = SeatbeltProfileCacheKey {
+            binary: stamp,
+            fs_scoped: spec.fs_scoped,
+            net_deny: spec.net_deny,
+            no_children: spec.no_children,
+            has_writable_root: domain.writable_root().is_some(),
+            has_extra_writable_roots: !domain.extra_writable_roots().is_empty(),
+        };
+        if let Some(&cached) = seatbelt_probe_cache().lock().unwrap().get(&cache_key) {
+            return if cached {
+                Ok(())
+            } else {
+                Err(Refusal::Unavailable)
+            };
         }
-        let status = Command::new(&self.binary)
+        let ok = Command::new(&self.binary)
             .arg("-p")
             .arg(Self::profile(spec, domain))
             .arg("/usr/bin/true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        match status {
-            Ok(exit) if exit.success() => Ok(()),
-            _ => Err(Refusal::Unavailable),
+            .status()
+            .is_ok_and(|exit| exit.success());
+        let mut cache = seatbelt_probe_cache().lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(cache_key, ok);
+        if ok {
+            Ok(())
+        } else {
+            Err(Refusal::Unavailable)
         }
     }
 
@@ -450,8 +571,22 @@ impl Adapter for Seatbelt {
         } else {
             seatbelt
         };
+        if let Some(dir) = command.get_current_dir() {
+            confined.current_dir(dir);
+        }
         if spec.scrub_env {
             confined.env_clear();
+        } else {
+            for (key, value) in command.get_envs() {
+                match value {
+                    Some(val) => {
+                        confined.env(key, val);
+                    }
+                    None => {
+                        confined.env_remove(key);
+                    }
+                }
+            }
         }
         for (key, value) in domain.env() {
             confined.env(key, value);
@@ -469,19 +604,10 @@ impl Adapter for Seatbelt {
 
 #[cfg(target_os = "macos")]
 impl HostMemoryProbe for Seatbelt {
+    /// Query macOS host memory directly in-process via `sysctlbyname`
+    /// (zero subprocess spawns).
     fn host_memory_status(&self) -> Result<HostMemoryStatus, Refusal> {
-        let guard = self.guard.as_ref().ok_or(Refusal::Unavailable)?;
-        let output = Command::new(guard)
-            .arg("--host-memory")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| Refusal::Unavailable)?;
-        if !output.status.success() {
-            return Err(Refusal::Unavailable);
-        }
-        let text = String::from_utf8(output.stdout).map_err(|_| Refusal::Unavailable)?;
-        parse_host_memory_status(&text).ok_or(Refusal::Unavailable)
+        sys::darwin_host_memory_status()
     }
 }
 
@@ -552,6 +678,16 @@ pub fn place<A: Adapter>(
     target.args(command.get_args());
     if let Some(dir) = command.get_current_dir() {
         target.current_dir(dir);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(val) => {
+                target.env(key, val);
+            }
+            None => {
+                target.env_remove(key);
+            }
+        }
     }
     let mut confined = adapter.wrap(spec, domain, &target);
     confined.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -641,6 +777,13 @@ impl Confined {
     /// Terminate the complete process tree as a resource-governance action.
     pub fn evict_process_tree(&self) -> Result<(), ResourceUpdateError> {
         self.apply_memory_pressure_action(MemoryTreePressureAction::EvictTree)
+    }
+
+    /// Terminate the confined child (and its resource-guarded process tree if
+    /// present).
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        let _ = self.evict_process_tree();
+        self.child.kill()
     }
 
     /// Poll whether the confined process has exited without reaping it twice.

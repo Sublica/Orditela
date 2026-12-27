@@ -1,19 +1,48 @@
-//! The relay's Win32 boundary: named-pipe server instances plus a
-//! byte-pump between a public client pipe and the host's upstream
-//! pipe. All `unsafe` is confined to this module.
+//! The relay's Win32 boundary: overlapped named-pipe server instances
+//! plus a full-duplex byte-pump between a public client pipe and the
+//! host's upstream pipe. All `unsafe` is confined to this module.
+//!
+//! Each pipe is opened with `FILE_FLAG_OVERLAPPED` so concurrent
+//! `ReadFile` and `WriteFile` calls on opposite directions never
+//! serialize or deadlock on NT's synchronous `FileObject->Lock`.
 #![allow(unsafe_code)]
 
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::io::FromRawHandle as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+type Handle = *mut core::ffi::c_void;
+
+const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 const ERROR_PIPE_CONNECTED: u32 = 535;
+const ERROR_IO_PENDING: u32 = 997;
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: Handle,
+}
+
+impl Overlapped {
+    fn with_event(h_event: Handle) -> Self {
+        Self {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event,
+        }
+    }
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -26,22 +55,82 @@ unsafe extern "system" {
         in_buffer_size: u32,
         default_timeout: u32,
         security_attributes: *const core::ffi::c_void,
-    ) -> *mut core::ffi::c_void;
-    fn ConnectNamedPipe(pipe: *mut core::ffi::c_void, overlapped: *mut core::ffi::c_void) -> i32;
+    ) -> Handle;
+    fn ConnectNamedPipe(pipe: Handle, overlapped: *mut Overlapped) -> i32;
+    fn CreateEventW(
+        security_attributes: *const core::ffi::c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn ResetEvent(event: Handle) -> i32;
+    fn ReadFile(
+        file: Handle,
+        buffer: *mut u8,
+        bytes_to_read: u32,
+        bytes_read: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn WriteFile(
+        file: Handle,
+        buffer: *const u8,
+        bytes_to_write: u32,
+        bytes_written: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn GetOverlappedResult(
+        file: Handle,
+        overlapped: *mut Overlapped,
+        bytes_transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
+    fn CancelIoEx(file: Handle, overlapped: *const Overlapped) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
     fn GetLastError() -> u32;
+}
+
+struct OwnedHandle(Handle);
+
+// SAFETY: `OwnedHandle` wraps a `FILE_FLAG_OVERLAPPED` named-pipe handle;
+// concurrent reads and writes use distinct per-operation `OVERLAPPED`
+// structs and manual-reset events, and `CloseHandle` runs once in `Drop`.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    fn raw(&self) -> Handle {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn new_event() -> io::Result<OwnedHandle> {
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedHandle(handle))
 }
 
 fn wide(name: &OsStr) -> Vec<u16> {
     name.encode_wide().chain(Some(0)).collect()
 }
 
-/// Create one instance of `name` and block until a peer connects;
-/// the connected pipe is returned as an owned `File`.
-fn accept(name: &OsStr) -> io::Result<File> {
+/// Create one overlapped instance of `name` and wait until a peer connects.
+fn accept(name: &OsStr) -> io::Result<OwnedHandle> {
     let handle = unsafe {
         CreateNamedPipeW(
             wide(name).as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             0, // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
             PIPE_UNLIMITED_INSTANCES,
             8192,
@@ -50,33 +139,117 @@ fn accept(name: &OsStr) -> io::Result<File> {
             std::ptr::null(),
         )
     };
-    if handle.is_null() || handle == (-1isize) as *mut core::ffi::c_void {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
-    if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-        let error = io::Error::last_os_error();
-        drop(unsafe { File::from_raw_handle(handle) }); // closes the pipe
-        return Err(error);
+    let pipe = OwnedHandle(handle);
+    let event = new_event()?;
+    let mut ov = Overlapped::with_event(event.raw());
+    let connected = unsafe { ConnectNamedPipe(pipe.raw(), &mut ov) };
+    if connected == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            let mut transferred = 0u32;
+            let ok = unsafe { GetOverlappedResult(pipe.raw(), &mut ov, &mut transferred, 1) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if err != ERROR_PIPE_CONNECTED {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
     }
-    Ok(unsafe { File::from_raw_handle(handle) })
+    Ok(pipe)
 }
 
-/// Pump bytes both ways between `left` and `right` until either side
-/// closes; each direction gets its own handle via `try_clone`.
-fn pump(left: File, right: File) {
-    let (mut left_read, mut left_write) = match (left.try_clone(), left.try_clone()) {
-        (Ok(read), Ok(write)) => (read, write),
-        _ => return,
+fn read_overlapped(handle: Handle, buf: &mut [u8], event: Handle) -> io::Result<usize> {
+    unsafe { ResetEvent(event) };
+    let mut ov = Overlapped::with_event(event);
+    let mut read = 0u32;
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            &mut ov,
+        )
     };
-    let (mut right_read, mut right_write) = match (right.try_clone(), right.try_clone()) {
-        (Ok(read), Ok(write)) => (read, write),
-        _ => return,
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            let done = unsafe { GetOverlappedResult(handle, &mut ov, &mut read, 1) };
+            if done == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    Ok(read as usize)
+}
+
+fn write_all_overlapped(handle: Handle, mut data: &[u8], event: Handle) -> io::Result<()> {
+    while !data.is_empty() {
+        unsafe { ResetEvent(event) };
+        let mut ov = Overlapped::with_event(event);
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                data.as_ptr(),
+                data.len() as u32,
+                &mut written,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let done = unsafe { GetOverlappedResult(handle, &mut ov, &mut written, 1) };
+                if done == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+        }
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        data = &data[written as usize..];
+    }
+    Ok(())
+}
+
+fn copy_overlapped(src: &OwnedHandle, dst: &OwnedHandle) {
+    let (Ok(read_ev), Ok(write_ev)) = (new_event(), new_event()) else {
+        return;
     };
-    let forward = std::thread::spawn(move || {
-        let _ = io::copy(&mut left_read, &mut right_write);
-    });
-    let _ = io::copy(&mut right_read, &mut left_write);
+    let mut buf = [0u8; 8192];
+    loop {
+        match read_overlapped(src.raw(), &mut buf, read_ev.raw()) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if write_all_overlapped(dst.raw(), &buf[..n], write_ev.raw()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    // Cancel the peer direction's pending read so both pump threads exit promptly.
+    unsafe {
+        CancelIoEx(dst.raw(), std::ptr::null());
+    }
+}
+
+/// Pump bytes both ways between `left` and `right` until either side closes.
+fn pump(left: OwnedHandle, right: OwnedHandle) {
+    let left = Arc::new(left);
+    let right = Arc::new(right);
+    let fwd_left = Arc::clone(&left);
+    let fwd_right = Arc::clone(&right);
+    let forward = std::thread::spawn(move || copy_overlapped(&fwd_left, &fwd_right));
+    copy_overlapped(&right, &left);
     let _ = forward.join();
 }
 

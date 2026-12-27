@@ -100,14 +100,25 @@ export interface ToolResult extends Omit<ToolBinding, "payload"> {
 }
 
 export type Prepared = Readonly<Record<string, string>>;
-export type ToolReceipt = { effect: string; outcome: string } | null;
+export type ToolReceipt =
+  | { effect: string; outcome: string }
+  | { effect: string; outcome_json: unknown }
+  | null;
 type MaybePromise<T> = T | Promise<T>;
 type Prepare = (binding: Readonly<ToolBinding>) => MaybePromise<Prepared>;
+
+export function jsonReceipt(binding: Readonly<ToolBinding>, value: unknown): ToolReceipt {
+  return { effect: binding.effect, outcome_json: value };
+}
 
 export interface ToolPort {
   execute(binding: Readonly<ToolBinding>, prepared: Prepared): MaybePromise<ToolReceipt>;
   /** Look up independent evidence only. Never execute on a miss. */
   lookup(binding: Readonly<ToolBinding>): MaybePromise<ToolReceipt>;
+  /** Optional JSON-native execution returning a structured value bound to binding.effect, or undefined/null if uncertain. Use execute() + jsonReceipt(binding, null) to settle literal JSON null. */
+  executeJson?(binding: Readonly<ToolBinding>, prepared: Prepared): MaybePromise<unknown>;
+  /** Optional JSON-native lookup returning structured independent evidence, or undefined/null if unknown. */
+  lookupJson?(binding: Readonly<ToolBinding>): MaybePromise<unknown>;
 }
 
 export class ToolError extends Error {}
@@ -296,7 +307,12 @@ export class ToolHost {
       if (prepare) {
         let receipt: ToolReceipt;
         if (lookup) {
-          receipt = await this.#port.lookup(binding);
+          if (typeof this.#port.lookupJson === "function") {
+            const val = await this.#port.lookupJson(binding);
+            receipt = val === undefined || val === null ? null : { effect: binding.effect, outcome_json: val };
+          } else {
+            receipt = await this.#port.lookup(binding);
+          }
         } else {
           const prepared = await prepare(binding);
           if (!prepared || Object.getPrototypeOf(prepared) !== Object.prototype) {
@@ -306,10 +322,32 @@ export class ToolHost {
           if (values.some(([key, value]) => key in binding || typeof value !== "string")) {
             throw new ToolError("invalid plugin output");
           }
-          receipt = await this.#port.execute(binding, Object.freeze(Object.fromEntries(values)));
+          const frozen = Object.freeze(Object.fromEntries(values));
+          if (typeof this.#port.executeJson === "function") {
+            const val = await this.#port.executeJson(binding, frozen);
+            receipt = val === undefined || val === null ? null : { effect: binding.effect, outcome_json: val };
+          } else {
+            receipt = await this.#port.execute(binding, frozen);
+          }
         }
-        if (receipt?.effect === binding.effect && typeof receipt.outcome === "string") {
-          return { effect: receipt.effect, outcome: receipt.outcome };
+        if (receipt && receipt.effect === binding.effect) {
+          if ("outcome_json" in receipt) {
+            // Ensure JSON-serializable before sending across the NDJSON wire.
+            const encoded = JSON.stringify(receipt.outcome_json);
+            if (encoded === undefined) {
+              throw new ToolError("non_serializable_outcome_json");
+            }
+            return { effect: receipt.effect, outcome_json: JSON.parse(encoded) };
+          }
+          if (typeof receipt.outcome === "string") {
+            return { effect: receipt.effect, outcome: receipt.outcome };
+          }
+          if (receipt.outcome !== null && receipt.outcome !== undefined) {
+            const encoded = JSON.stringify(receipt.outcome);
+            if (encoded !== undefined) {
+              return { effect: receipt.effect, outcome_json: JSON.parse(encoded) };
+            }
+          }
         }
       }
     } catch {

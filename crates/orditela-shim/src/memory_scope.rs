@@ -7,13 +7,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use orditela_core::{FrameId, MemoryControlAction};
 use orditela_shim::{MemoryGovernanceContract, endpoint, spawn_detached};
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -270,8 +272,51 @@ where
     })
 }
 
-fn admit_to_scope<A>(state: &Arc<Mutex<ScopeState<A>>>, admission: Admission, stream: ScopeStream)
-where
+struct ScopeWake {
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl ScopeWake {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let _guard = self.mu.lock().unwrap();
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(unix)]
+struct ShutdownSignal {
+    tx: Mutex<Option<rustix::fd::OwnedFd>>,
+}
+
+#[cfg(unix)]
+impl ShutdownSignal {
+    fn new(tx: rustix::fd::OwnedFd) -> Self {
+        Self {
+            tx: Mutex::new(Some(tx)),
+        }
+    }
+
+    fn trigger(&self) {
+        if let Some(fd) = self.tx.lock().unwrap().as_ref() {
+            let _ = rustix::io::write(fd, &[1u8]);
+        }
+    }
+}
+
+fn admit_to_scope<A>(
+    state: &Arc<Mutex<ScopeState<A>>>,
+    wake: &ScopeWake,
+    admission: Admission,
+    stream: ScopeStream,
+) where
     A: orditela_sandbox::Adapter + orditela_sandbox::HostMemoryProbe,
 {
     let writer = match stream.clone_stream() {
@@ -340,26 +385,38 @@ where
                     priority_weight: admission.contract.priority_weight,
                 },
             );
+            drop(locked);
+            wake.notify();
         }
         Err(error) => {
             let _ = write_line(
                 &writer,
                 &format!("ERROR 0 {}", hex_text(&error.to_string())),
             );
+            drop(locked);
+            wake.notify();
         }
     }
 }
 
-struct PendingAdmission(Arc<AtomicUsize>);
+struct PendingAdmission {
+    count: Arc<AtomicUsize>,
+    wake: Arc<ScopeWake>,
+}
 
 impl Drop for PendingAdmission {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.wake.notify();
+        }
     }
 }
 
-fn serve_scope_client<A>(stream: ScopeStream, state: Arc<Mutex<ScopeState<A>>>)
-where
+fn serve_scope_client<A>(
+    stream: ScopeStream,
+    state: Arc<Mutex<ScopeState<A>>>,
+    wake: Arc<ScopeWake>,
+) where
     A: orditela_sandbox::Adapter + orditela_sandbox::HostMemoryProbe,
 {
     let Ok(read_stream) = stream.clone_stream() else {
@@ -394,7 +451,7 @@ where
         );
         return;
     };
-    admit_to_scope(&state, admission, stream);
+    admit_to_scope(&state, &wake, admission, stream);
 }
 
 struct PendingExit {
@@ -524,27 +581,46 @@ fn control_loop<A>(
     socket: PathBuf,
     shutdown: Arc<AtomicBool>,
     pending_admissions: Arc<AtomicUsize>,
-) where
+    wake: Arc<ScopeWake>,
+    #[cfg(unix)] shutdown_signal: Arc<ShutdownSignal>,
+) -> JoinHandle<()>
+where
     A: orditela_sandbox::Adapter + orditela_sandbox::HostMemoryProbe + Send + 'static,
 {
     thread::spawn(move || {
         loop {
-            collect_scope_exits(&state);
-            let idle = {
-                let locked = state.lock().unwrap();
-                locked.next_frame != 1 && locked.clients.is_empty()
-            };
-            // The shared scope has no value while idle: all balancing state
-            // belongs to live competing workloads. Retire it once no admission
-            // is in flight; the next exec creates a fresh endpoint and scope.
-            if idle && pending_admissions.load(Ordering::SeqCst) == 0 {
-                shutdown.store(true, Ordering::SeqCst);
-                let _ = ScopeStream::connect(&socket);
+            if shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            let (has_clients, had_any_admission) = {
+                let locked = state.lock().unwrap();
+                (!locked.clients.is_empty(), locked.next_frame != 1)
+            };
+            if !has_clients {
+                // The shared scope has no value while idle after workloads have
+                // run: retire it once no admission is in flight. Before any
+                // workload arrives, park on the Condvar with 0 wakeups/sec.
+                if had_any_admission && pending_admissions.load(Ordering::SeqCst) == 0 {
+                    shutdown.store(true, Ordering::SeqCst);
+                    #[cfg(unix)]
+                    shutdown_signal.trigger();
+                    #[cfg(not(unix))]
+                    let _ = ScopeStream::connect(&socket);
+                    break;
+                }
+                let guard = wake.mu.lock().unwrap();
+                let _guard = wake.cv.wait(guard).unwrap();
+                continue;
+            }
+            collect_scope_exits(&state);
+            let guard = wake.mu.lock().unwrap();
+            let (_guard, _) = wake
+                .cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap();
         }
-    });
+        let _ = &socket;
+    })
 }
 
 pub fn run_memory_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -570,54 +646,115 @@ pub fn run_memory_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Err
     let socket = endpoint(dir, SCOPE_ID);
     let shutdown = Arc::new(AtomicBool::new(false));
     let pending_admissions = Arc::new(AtomicUsize::new(0));
-    control_loop(
-        state.clone(),
-        socket.clone(),
-        shutdown.clone(),
-        pending_admissions.clone(),
-    );
+    let wake = Arc::new(ScopeWake::new());
     #[cfg(unix)]
     {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
         // A stale socket is removed by the client startup path only after its
         // connection was refused; never unlink a live endpoint here.
         let listener = UnixListener::bind(&socket)?;
-        for stream in listener.incoming() {
+        let bound_identity = std::fs::metadata(&socket).ok().map(|m| (m.dev(), m.ino()));
+        listener.set_nonblocking(true)?;
+        let (shutdown_rx, shutdown_tx) = rustix::pipe::pipe()?;
+        let shutdown_signal = Arc::new(ShutdownSignal::new(shutdown_tx));
+        let control_handle = control_loop(
+            state.clone(),
+            socket.clone(),
+            shutdown.clone(),
+            pending_admissions.clone(),
+            wake.clone(),
+            shutdown_signal.clone(),
+        );
+        let poll_timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        loop {
             if shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            match stream {
-                Ok(stream) => {
-                    pending_admissions.fetch_add(1, Ordering::SeqCst);
-                    let guard = PendingAdmission(pending_admissions.clone());
-                    let state = state.clone();
-                    thread::spawn(move || {
-                        let _pending = guard;
-                        serve_scope_client(ScopeStream::Unix(stream), state);
-                    });
+            if let Some(expected) = bound_identity {
+                let current = std::fs::metadata(&socket).ok().map(|m| (m.dev(), m.ino()));
+                if current != Some(expected) {
+                    shutdown.store(true, Ordering::SeqCst);
+                    wake.notify();
+                    break;
                 }
-                // A probe that connects and closes before accept(2) can surface
-                // as ECONNABORTED on Unix. That client failure must not retire
-                // the host-wide balancing scope.
-                Err(_) => continue,
+            }
+            let mut fds = [
+                PollFd::new(&listener, PollFlags::IN),
+                PollFd::new(&shutdown_rx, PollFlags::IN),
+            ];
+            match poll(&mut fds, Some(&poll_timeout)) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+            if shutdown.load(Ordering::SeqCst) || fds[1].revents().contains(PollFlags::IN) {
+                break;
+            }
+            if fds[0].revents().contains(PollFlags::IN) {
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            pending_admissions.fetch_add(1, Ordering::SeqCst);
+                            let guard = PendingAdmission {
+                                count: pending_admissions.clone(),
+                                wake: wake.clone(),
+                            };
+                            let state = state.clone();
+                            let wake = wake.clone();
+                            thread::spawn(move || {
+                                let _pending = guard;
+                                serve_scope_client(ScopeStream::Unix(stream), state, wake);
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        // A probe that connects and closes before accept(2) can surface
+                        // as ECONNABORTED on Unix. That client failure must not retire
+                        // the host-wide balancing scope.
+                        Err(_) => break,
+                    }
+                }
             }
         }
+        shutdown.store(true, Ordering::SeqCst);
+        wake.notify();
+        let _ = control_handle.join();
         Ok(())
     }
     #[cfg(windows)]
     {
+        let control_handle = control_loop(
+            state.clone(),
+            socket.clone(),
+            shutdown.clone(),
+            pending_admissions.clone(),
+            wake.clone(),
+        );
         loop {
             if shutdown.load(Ordering::SeqCst) {
-                return Ok(());
+                break;
             }
             let stream = crate::pipe::accept(socket.as_os_str())?;
             pending_admissions.fetch_add(1, Ordering::SeqCst);
-            let guard = PendingAdmission(pending_admissions.clone());
+            let guard = PendingAdmission {
+                count: pending_admissions.clone(),
+                wake: wake.clone(),
+            };
             let state = state.clone();
+            let wake = wake.clone();
             thread::spawn(move || {
                 let _pending = guard;
-                serve_scope_client(ScopeStream::File(stream), state);
+                serve_scope_client(ScopeStream::File(stream), state, wake);
             });
         }
+        shutdown.store(true, Ordering::SeqCst);
+        wake.notify();
+        let _ = control_handle.join();
+        Ok(())
     }
 }
 
@@ -641,7 +778,7 @@ fn ensure_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let args = vec![
         "memory-scope".to_owned(),
         "--dir".to_owned(),
-        dir.to_string_lossy().into_owned(),
+        ".".to_owned(),
     ];
     spawn_detached(&program, &args, dir)?;
     let mut last_error = None;

@@ -190,7 +190,13 @@ impl AdpServer {
         binary: &Path,
     ) -> std::io::Result<Self> {
         let (public, upstream) = pipe_names(socket);
-        let relay = std::process::Command::new(binary)
+        let mut cmd = std::process::Command::new(binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let relay = cmd
             .arg(&public)
             .arg(&upstream)
             .stdin(Stdio::null())

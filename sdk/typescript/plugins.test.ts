@@ -237,4 +237,32 @@ for (const name of ["local", "headless"]) {
     assert.equal((await host.execute(2, "lease-2")).state, "in_doubt");
     assert.equal(writes, 0);
   });
+
+  test(`${name}: executeJson/lookupJson treat null as unknown and settle objects`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "orditela-json-"));
+    let lookupVal: unknown = null;
+    const host = await ToolHost.start(binary, [root], {
+      execute() { throw new Error("unexpected execute"); },
+      lookup() { throw new Error("unexpected lookup"); },
+      executeJson() { return null; },
+      lookupJson() { return lookupVal; },
+    });
+    t.after(async () => {
+      try { await host.close(); } finally { await rm(root, { recursive: true }); }
+    });
+    await host.open(config);
+    await host.load(preserve, first);
+    await host.activate(first, 0);
+    await host.begin(request(1));
+    // executeJson returning null must stay in_doubt, not settle JSON "null".
+    const uncertain = await host.execute(1, "lease-1");
+    assert.equal(uncertain.state, "in_doubt");
+    // lookupJson returning null must also stay in_doubt.
+    assert.equal((await host.recover(1)).state, "in_doubt");
+    // lookupJson returning a structured object settles with that JSON payload.
+    lookupVal = { ok: true, files: ["note.md"] };
+    const settled = await host.recover(1);
+    assert.equal(settled.state, "settled");
+    assert.deepEqual(JSON.parse(settled.outcome ?? "null"), { ok: true, files: ["note.md"] });
+  });
 }

@@ -11,14 +11,16 @@
 //! run that confines copies of itself and reports which primitives the
 //! OS actually enforced; a dimension the probe cannot prove refuses
 //! the start.
-#![cfg(windows)]
 
+use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 use crate::{
     Adapter, Domain, HostMemoryProbe, HostMemoryStatus, Isolation, MemoryControl, Refusal,
-    ResourceLimitError, parse_host_memory_status, windows_job_owner_arg, windows_resource_args,
+    ResourceLimitError, windows_job_owner_arg, windows_resource_args,
 };
 
 /// The primitives `orditela-winbox --probe` verified on this host.
@@ -70,11 +72,16 @@ impl AppContainer {
     /// degraded spawn.
     pub fn detect() -> Result<Self, Refusal> {
         if let Ok(exe) = std::env::current_exe() {
-            for name in ["orditela-winbox.exe", "orditela-winbox"] {
-                let sibling = exe.with_file_name(name);
-                if sibling.is_file() {
-                    return Self::at(sibling).usable();
+            let mut cursor = exe.parent();
+            for _ in 0..6 {
+                let Some(dir) = cursor else { break };
+                for name in ["orditela-winbox.exe", "orditela-winbox"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Self::at(candidate).usable();
+                    }
                 }
+                cursor = dir.parent();
             }
         }
         if let Some(path) = std::env::var_os("PATH") {
@@ -161,6 +168,7 @@ impl AppContainer {
             || spec.resources.requires_enforcement()
         {
             let mut confined = Command::new(&self.winbox);
+            confined.creation_flags(CREATE_NO_WINDOW);
             confined.args(Self::confiner_args_with_resource_owner(
                 spec,
                 domain,
@@ -175,8 +183,22 @@ impl AppContainer {
             confined.args(command.get_args());
             confined
         };
+        if let Some(dir) = command.get_current_dir() {
+            confined.current_dir(dir);
+        }
         if spec.scrub_env {
             confined.env_clear();
+        } else {
+            for (key, value) in command.get_envs() {
+                match value {
+                    Some(val) => {
+                        confined.env(key, val);
+                    }
+                    None => {
+                        confined.env_remove(key);
+                    }
+                }
+            }
         }
         for (key, value) in domain.env() {
             confined.env(key, value);
@@ -188,6 +210,7 @@ impl AppContainer {
     /// enforced inside the probe's confined copies.
     fn probe(&self) -> Result<Primitives, Refusal> {
         let output = Command::new(&self.winbox)
+            .creation_flags(CREATE_NO_WINDOW)
             .arg("--probe")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -207,18 +230,10 @@ fn flag(bit: bool) -> &'static str {
 }
 
 impl HostMemoryProbe for AppContainer {
+    /// Query Windows host memory directly in-process via `GlobalMemoryStatusEx`
+    /// (zero subprocess spawns).
     fn host_memory_status(&self) -> Result<HostMemoryStatus, Refusal> {
-        let output = Command::new(&self.winbox)
-            .arg("--host-memory")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| Refusal::Unavailable)?;
-        if !output.status.success() {
-            return Err(Refusal::Unavailable);
-        }
-        let text = String::from_utf8(output.stdout).map_err(|_| Refusal::Unavailable)?;
-        parse_host_memory_status(&text).ok_or(Refusal::Unavailable)
+        crate::sys::windows_host_memory_status()
     }
 }
 

@@ -306,10 +306,8 @@ mod adp {
     use std::fs::{File, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Write};
     #[cfg(unix)]
-    use std::os::unix::net::UnixStream;
-    use std::path::Path;
-    #[cfg(windows)]
-    use std::path::PathBuf;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
 
     struct Client<S> {
         reader: BufReader<S>,
@@ -380,12 +378,65 @@ mod adp {
         }
     }
 
+    #[cfg(unix)]
+    fn unix_socket_transport_available() -> bool {
+        fn probe(socket: &Path) -> bool {
+            match UnixListener::bind(socket) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
+                Err(error) => panic!("unexpected ADP transport probe failure: {error}"),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("probe.sock");
+        if socket.as_os_str().as_encoded_bytes().len() < 96 {
+            return probe(&socket);
+        }
+
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..100 {
+            let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let scratch = PathBuf::from(format!(
+                ".orditela-adp-probe-{}-{ordinal}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&scratch) {
+                Ok(()) => {
+                    let socket = scratch.join("probe.sock");
+                    let available = probe(&socket);
+                    let _ = std::fs::remove_file(&socket);
+                    let _ = std::fs::remove_dir(&scratch);
+                    return available;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return false,
+                Err(error) => panic!("unexpected ADP transport probe failure: {error}"),
+            }
+        }
+        panic!("failed to allocate an ADP transport probe directory")
+    }
+
     #[test]
     fn adp_serves_tree_trace_steer_replay() {
         #[cfg(unix)]
+        if !unix_socket_transport_available() {
+            return;
+        }
+        #[cfg(unix)]
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
-        let socket = dir.path().join("adp.sock");
+        let socket = {
+            let socket = dir.path().join("adp.sock");
+            // Unix socket paths are short on every POSIX host. A deeply
+            // nested test TMPDIR must not make the transport unrepresentable;
+            // use a process-unique relative socket inside the test cwd instead.
+            if socket.as_os_str().as_encoded_bytes().len() < 96 {
+                socket
+            } else {
+                PathBuf::from(format!("orditela-adp-{}.sock", std::process::id()))
+            }
+        };
         #[cfg(windows)]
         let socket = PathBuf::from(format!(r"\\.\pipe\orditela-adp-{}", std::process::id()));
         let mut session = Session::admit(
@@ -519,6 +570,56 @@ fn target_binary(name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+fn seatbelt_control_available() -> bool {
+    std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg("(version 1)(deny default)(allow mach*)(allow sysctl*)(allow ipc*)(allow signal)(allow file-read*)(allow file-write*)(allow process*)(allow network*)")
+        .arg("/usr/bin/true")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// True only when this host can apply the exact memory-governed Seatbelt
+/// profile. Where an ambient sandbox already denies nested confinement,
+/// prove placement still refuses closed and omit impossible live assertions.
+#[cfg(target_os = "macos")]
+fn memory_enforceable<A: orditela_sandbox::Adapter>(
+    adapter: &A,
+    soft_cap_bytes: u64,
+    hard_cap_bytes: u64,
+) -> bool {
+    use orditela_sandbox::{Domain, Isolation, Refusal, ResourceLimits};
+
+    let spec = Isolation {
+        resources: ResourceLimits {
+            memory_soft_cap_bytes: Some(soft_cap_bytes),
+            memory_hard_cap_bytes: Some(hard_cap_bytes),
+            ..ResourceLimits::NONE
+        },
+        ..Isolation::default()
+    };
+    let domain = Domain::read_only();
+    match adapter.enforces(spec, &domain) {
+        Ok(()) => true,
+        Err(Refusal::Unavailable) => {
+            if seatbelt_control_available() {
+                panic!("exact Seatbelt profile refused while the control profile applied");
+            }
+            let command = std::process::Command::new("/usr/bin/true");
+            assert_eq!(
+                orditela_sandbox::place(adapter, spec, &domain, &command).unwrap_err(),
+                Refusal::Unavailable
+            );
+            false
+        }
+        Err(refusal) => panic!("unexpected memory confinement failure: {refusal}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn dynamic_memory_governor_recaps_and_evicts_only_the_runaway_tree() {
     use std::process::Command;
@@ -534,6 +635,9 @@ fn dynamic_memory_governor_recaps_and_evicts_only_the_runaway_tree() {
     assert!(stress.is_file(), "memory stress helper was not built");
     let adapter = Seatbelt::at("/usr/bin/sandbox-exec").with_guard(guard);
     let host = adapter.host_memory_status().unwrap();
+    if !memory_enforceable(&adapter, 64 * 1024 * 1024, 96 * 1024 * 1024) {
+        return;
+    }
 
     let session = Session::admit(manifest("", 127), 8);
     let shared = session.shared();
@@ -657,6 +761,9 @@ fn memory_governor_returns_workload_output_independent_of_control() {
 
     let adapter =
         Seatbelt::at("/usr/bin/sandbox-exec").with_guard(target_binary("orditela-darwin-guard"));
+    if !memory_enforceable(&adapter, 64 * 1024 * 1024, 128 * 1024 * 1024) {
+        return;
+    }
     let session = Session::admit(manifest("", 127), 2);
     let mut governor = MemoryGovernor::new(adapter, session.shared(), Duration::from_millis(25));
     let contract = ProcessMemoryContract {

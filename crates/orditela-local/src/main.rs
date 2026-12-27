@@ -24,7 +24,7 @@ orditela: local, trusted-operator host
   orditela integrity list                         list registered local capabilities
   orditela integrity hash FILE                    SHA-256 of one file
   orditela integrity manifest ROOT                print the source manifest
-  orditela integrity check ROOT                   check resource availability with AOR
+  orditela integrity check ROOT                   check local resource availability
   orditela integrity write NEW_STATE ROOT [BASE]  publish SHA256SUMS; BASE is its prior SHA-256
   orditela integrity verify ROOT                  check SHA256SUMS against the entire tree
   orditela integrity lookup STATE                 inspect the original result, no resubmission
@@ -58,6 +58,7 @@ fn main() -> ExitCode {
 }
 
 fn create_dir(dir: &Path) -> CliResult<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -202,7 +203,9 @@ fn run() -> CliResult<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         ["integrity", args @ ..] => integrity_cli::command(args)?,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        ["work", dir, action] => work_cli::command(Path::new(dir), action)?,
+        ["work", dir, action, flags @ ..] => {
+            work_cli::command_with_args(Path::new(dir), action, flags)?
+        }
         ["__demo_fixture", role @ ("writer" | "reviewer")] => demo::fixture(role)?,
         ["demo"] => {
             let temp = tempfile::tempdir()?;

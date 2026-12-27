@@ -6,10 +6,22 @@
 use std::collections::BTreeMap;
 
 mod evaluate;
+pub mod gate;
+pub mod graph;
 mod propose;
+pub mod wasm;
 
 pub use evaluate::{Case, Grant, Head, Report, Run, Trial, approve, evaluate};
+pub use gate::{
+    ApprovalAuthority, ApprovalRejection, BranchPolicy, BranchTier, DEFAULT_DEV_EXACT_REFS,
+    DEFAULT_DEV_PREFIXES, DEFAULT_FROZEN_KERNEL_PREFIXES, EvolutionDecisionInput, EvolutionPolicy,
+    EvolutionReceipt, EvolutionVerdict, FrozenPathPolicy, FrozenPathViolation, GateCheckRecord,
+    GateCommandSpec, GateError, GateKind, HumanApprovalToken, PathViolationReason, PromotionStatus,
+    RECEIPT_VERSION, evaluate_evolution_decision, sha256_hex,
+};
+pub use graph::{GraphPolicy, GraphPolicyError};
 pub use propose::{Observation, Proposal, Proposer};
+pub use wasm::{WasmBudget, WasmDecision, WasmPolicy, WasmPolicyError, hash_condition};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Policy {

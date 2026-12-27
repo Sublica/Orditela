@@ -11,9 +11,21 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use orditela_core::{Cas, Verdict};
+
+/// Heavy ephemeral build/cache directories excluded from workspace snapshots.
+const EXCLUDED_SNAPSHOT_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".dart_tool",
+    "build",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    ".next",
+    ".turbo",
+];
 
 /// One MVCC fault: either the filesystem clone/promotion failed or the
 /// store refused the commit.
@@ -80,35 +92,42 @@ where
     }
 }
 
-/// Clone `src` into a fresh `dst`. On APFS a `clonefile` copy is a true
-/// copy-on-write clone; anywhere else the fallback is a deep copy —
-/// either way the snapshot shares no mutable state with the live tree.
+/// Clone `src` into a fresh `dst` using native OS copy-on-write per tracked
+/// file (`clonefile(2)` on macOS APFS, `FICLONE` on Linux) while skipping
+/// heavy ephemeral build directories (`target/`, `node_modules/`, etc.).
+/// Falls back to a file copy when the filesystem does not support reflinks.
 fn clone_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    let cloned = Command::new("/bin/cp")
-        .arg("-Rc")
-        .arg(src)
-        .arg(dst)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if cloned {
-        return Ok(());
-    }
-    copy_tree(src, dst)
+    clone_tree_inner(src, dst)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    std::fs::create_dir(dst)?;
+fn clone_tree_inner(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
+        let name = entry.file_name();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if name
+                .to_str()
+                .is_some_and(|s| EXCLUDED_SNAPSHOT_DIRS.contains(&s))
+            {
+                continue;
+            }
+            clone_tree_inner(&entry.path(), &dst.join(&name))?;
+        } else if file_type.is_symlink() {
+            let link_target = std::fs::read_link(entry.path())?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link_target, dst.join(&name))?;
+            #[cfg(windows)]
+            {
+                let _ = link_target;
+                std::fs::copy(entry.path(), dst.join(&name))?;
+            }
         } else {
-            std::fs::copy(entry.path(), target)?;
+            let target = dst.join(&name);
+            if orditela_sandbox::clone_file(&entry.path(), &target).is_err() {
+                std::fs::copy(entry.path(), &target)?;
+            }
         }
     }
     Ok(())

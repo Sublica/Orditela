@@ -5,8 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::process::{ChildStderr, ChildStdout, Command};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -324,9 +323,23 @@ where
         }
     }
 
+    /// Number of subordinate process trees currently managed by this governor.
+    pub fn active_process_count(&self) -> usize {
+        self.processes.len()
+    }
+
+    /// True when no subordinate process trees are currently managed.
+    pub fn is_idle(&self) -> bool {
+        self.processes.is_empty()
+    }
+
     /// Run one deterministic low-frequency control cycle. Measurements are
     /// read only from the platform sideband; no workload output is consumed.
+    /// Returns immediately with zero host probes when no processes are active.
     pub fn control_cycle(&mut self) -> Result<Vec<MemoryControlAction>, MemoryControlCycleError> {
+        if self.processes.is_empty() {
+            return Ok(Vec::new());
+        }
         let host = self.adapter.host_memory_status().map_err(|_| {
             MemoryControlCycleError::new(MemoryRuntimeError::HostMemory, Vec::new())
         })?;
@@ -648,9 +661,10 @@ where
 
 /// A background independent control-plane loop. The sender half of workload
 /// stdout/stderr remains outside this thread; only scalar sideband control
-/// files or OS objects are touched here.
+/// files or OS objects are touched here. Parks on a [`Condvar`] with zero CPU
+/// wakeups when no workloads are active.
 pub struct MemoryGovernorHandle {
-    stop: Arc<AtomicBool>,
+    stop_state: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -660,18 +674,31 @@ impl MemoryGovernorHandle {
     where
         A: Adapter + HostMemoryProbe + Send + 'static,
     {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
         let thread = {
-            let stop = stop.clone();
+            let stop_state = stop_state.clone();
             std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
+                let (lock, cv) = &*stop_state;
+                let mut stopped = lock.lock().unwrap();
+                while !*stopped {
+                    if governor.is_idle() {
+                        // Zero idle CPU wakeups: park until stopped.
+                        stopped = cv.wait(stopped).unwrap();
+                        continue;
+                    }
+                    drop(stopped);
                     let _ = governor.control_cycle();
-                    std::thread::sleep(governor.interval());
+                    stopped = lock.lock().unwrap();
+                    if *stopped {
+                        break;
+                    }
+                    let (next, _) = cv.wait_timeout(stopped, governor.interval()).unwrap();
+                    stopped = next;
                 }
             })
         };
         Self {
-            stop,
+            stop_state,
             thread: Some(thread),
         }
     }
@@ -679,7 +706,9 @@ impl MemoryGovernorHandle {
 
 impl Drop for MemoryGovernorHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, cv) = &*self.stop_state;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

@@ -27,6 +27,7 @@ use orditela_sandbox::{ResourceLimits, windows_job_memory_limit, windows_job_nam
 
 // Win32 constants — stable ABI values documented in the SDK headers.
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
@@ -50,6 +51,7 @@ const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
 const TRUSTEE_IS_SID: u32 = 0;
 const TRUSTEE_IS_UNKNOWN: u32 = 0;
 const ERROR_SUCCESS: u32 = 0;
+const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
 
 #[repr(C)]
 struct StartupInfoW {
@@ -243,6 +245,18 @@ unsafe extern "system" {
     fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 }
 
+#[link(name = "userenv")]
+unsafe extern "system" {
+    fn CreateAppContainerProfile(
+        app_container_name: *const u16,
+        display_name: *const u16,
+        description: *const u16,
+        capabilities: *const core::ffi::c_void,
+        capability_count: u32,
+        sid_app_container_sid: *mut *mut core::ffi::c_void,
+    ) -> i32;
+}
+
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn GetNamedSecurityInfoW(
@@ -295,17 +309,34 @@ fn container_name(root: Option<&Path>) -> OsString {
     OsString::from(format!("orditela-{hash:016x}"))
 }
 
-/// Derive the `AppContainer` SID for `name`. The returned pointer is a
-/// live `PSID` freed with `FreeSid`.
+/// Ensure the `AppContainer` profile exists for `name` (creating
+/// `\Sessions\<id>\AppContainerNamedObjects\<SID>` so `CreateProcessW`
+/// succeeds on Windows 11) and return its live `PSID` freed with `FreeSid`.
 fn derive_sid(name: &OsStr) -> Result<*mut core::ffi::c_void, ()> {
     let mut sid: *mut core::ffi::c_void = std::ptr::null_mut();
     let name = wide(name);
-    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-    if hr < 0 || sid.is_null() {
-        Err(())
-    } else {
-        Ok(sid)
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            name.as_ptr(),
+            name.as_ptr(),
+            std::ptr::null(),
+            0,
+            &mut sid,
+        )
+    };
+    if hr >= 0 && !sid.is_null() {
+        return Ok(sid);
     }
+    if hr == HRESULT_ALREADY_EXISTS {
+        sid = std::ptr::null_mut();
+        let derive_hr =
+            unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+        if derive_hr >= 0 && !sid.is_null() {
+            return Ok(sid);
+        }
+    }
+    Err(())
 }
 
 /// Grant `sid` an inheritable full-control DACL entry on `root` — the
@@ -805,6 +836,7 @@ fn spawn_suspended(
             std::ptr::null(),
             1, // inherit handles: the child's stdio is the confiner's
             CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
                 | if extended {
                     EXTENDED_STARTUPINFO_PRESENT
                 } else {
