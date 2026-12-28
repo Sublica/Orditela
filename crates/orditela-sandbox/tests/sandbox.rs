@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Fail-closed confinement and per-role isolation domains. The real
 //! macOS Seatbelt spawn proofs run only on macOS; the refusal paths and
 //! domain registry run everywhere.

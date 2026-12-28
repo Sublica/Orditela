@@ -44,36 +44,55 @@ impl Steer {
 
     /// Arm steering: subsequent performs park for a decision.
     pub fn arm(&self) {
-        self.state.lock().unwrap().armed = true;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed = true;
     }
 
     /// Disarm steering: performs flow straight through, and every
     /// parked effect resolves `Resume` — nothing is left waiting.
     pub fn disarm(&self) {
-        self.state.lock().unwrap().armed = false;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed = false;
         self.wake.notify_all();
     }
 
     /// Whether steering currently parks performs.
     pub fn armed(&self) -> bool {
-        self.state.lock().unwrap().armed
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed
     }
 
     /// Whether `key` is parked inside a handler right now.
     pub fn pending(&self, key: &str) -> bool {
-        self.state.lock().unwrap().parked.contains(key)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .parked
+            .contains(key)
     }
 
     /// Every effect key parked waiting for a decision.
     pub fn parked(&self) -> Vec<String> {
-        self.state.lock().unwrap().parked.iter().cloned().collect()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .parked
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// The ADP decision for a parked effect.
     pub fn decide(&self, key: &str, decision: Decision) {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .decisions
             .insert(key.to_owned(), decision);
         self.wake.notify_all();
@@ -83,7 +102,10 @@ impl Steer {
     /// `Some(decision)` when steered; `None` when disarmed (flow
     /// through).
     fn wait(&self, key: &str) -> Option<Decision> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.parked.insert(key.to_owned());
         let decision = loop {
             if !state.armed {
@@ -92,7 +114,10 @@ impl Steer {
             if let Some(decision) = state.decisions.get(key) {
                 break Some(*decision);
             }
-            state = self.wake.wait(state).unwrap();
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         };
         state.parked.remove(key);
         decision

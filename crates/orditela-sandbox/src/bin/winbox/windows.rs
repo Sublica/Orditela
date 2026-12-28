@@ -178,6 +178,7 @@ struct ExplicitAccessW {
 }
 
 #[link(name = "kernel32")]
+// SAFETY: The declarations use the Win32 system ABI, pointer-sized handles and fixed-width DWORD/BOOL fields.
 unsafe extern "system" {
     fn CreateProcessW(
         application: *const u16,
@@ -246,6 +247,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "userenv")]
+// SAFETY: The declarations use the Win32 system ABI, pointer-sized handles and fixed-width DWORD/BOOL fields.
 unsafe extern "system" {
     fn CreateAppContainerProfile(
         app_container_name: *const u16,
@@ -258,6 +260,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "advapi32")]
+// SAFETY: The declarations use the Win32 system ABI, pointer-sized handles and fixed-width DWORD/BOOL fields.
 unsafe extern "system" {
     fn GetNamedSecurityInfoW(
         name: *const u16,
@@ -315,6 +318,10 @@ fn container_name(root: Option<&Path>) -> OsString {
 fn derive_sid(name: &OsStr) -> Result<*mut core::ffi::c_void, ()> {
     let mut sid: *mut core::ffi::c_void = std::ptr::null_mut();
     let name = wide(name);
+    // SAFETY: `name` is a valid NUL-terminated UTF-16 slice alive for the
+    // duration of the call; `capabilities` is null with count 0; `&raw mut sid`
+    // points to valid writable storage that receives an allocated PSID on
+    // success (`hr >= 0`).
     let hr = unsafe {
         CreateAppContainerProfile(
             name.as_ptr(),
@@ -331,6 +338,7 @@ fn derive_sid(name: &OsStr) -> Result<*mut core::ffi::c_void, ()> {
     if hr == HRESULT_ALREADY_EXISTS {
         sid = std::ptr::null_mut();
         let derive_hr =
+            // SAFETY: The UTF-16 name is NUL-terminated and sid is a writable out-pointer owned by this call.
             unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
         if derive_hr >= 0 && !sid.is_null() {
             return Ok(sid);
@@ -345,6 +353,10 @@ fn grant_root(root: &Path, sid: *mut core::ffi::c_void) -> Result<(), ()> {
     let path = wide(root.as_os_str());
     let mut old_dacl: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `path` is a valid NUL-terminated UTF-16 path. `&raw mut old_dacl`
+    // and `&raw mut descriptor` point to writable pointer slots. On
+    // `ERROR_SUCCESS`, `descriptor` is owned and freed with `LocalFree` below,
+    // while `old_dacl` borrows memory inside `descriptor`.
     let got = unsafe {
         GetNamedSecurityInfoW(
             path.as_ptr(),
@@ -373,11 +385,18 @@ fn grant_root(root: &Path, sid: *mut core::ffi::c_void) -> Result<(), ()> {
         },
     };
     let mut new_dacl: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `access` is valid initialized storage referencing `sid` (valid
+    // for the call); `old_dacl` is valid while `descriptor` remains alive;
+    // `&raw mut new_dacl` receives a `LocalFree`-owned ACL on `ERROR_SUCCESS`.
     let built = unsafe { SetEntriesInAclW(1, &access, old_dacl, &mut new_dacl) };
     if built != ERROR_SUCCESS {
+        // SAFETY: `descriptor` was returned by `GetNamedSecurityInfoW` and is
+        // freed exactly once here before returning.
         unsafe { LocalFree(descriptor) };
         return Err(());
     }
+    // SAFETY: `path` is a valid NUL-terminated UTF-16 path and `new_dacl` is
+    // the valid ACL allocated by `SetEntriesInAclW` above.
     let applied = unsafe {
         SetNamedSecurityInfoW(
             path.as_ptr(),
@@ -389,6 +408,9 @@ fn grant_root(root: &Path, sid: *mut core::ffi::c_void) -> Result<(), ()> {
             std::ptr::null(),
         )
     };
+    // SAFETY: `new_dacl` and `descriptor` were allocated by Win32 security APIs
+    // and are each freed exactly once via `LocalFree` (`old_dacl` is inside
+    // `descriptor` and must not be freed separately).
     unsafe {
         LocalFree(new_dacl);
         LocalFree(descriptor);
@@ -411,6 +433,9 @@ fn create_job(
     limits.validate().map_err(|_| ())?;
     let name_text = windows_job_name(owner_pid);
     let name = wide(OsStr::new(&name_text));
+    // SAFETY: `name` is a valid NUL-terminated UTF-16 slice alive for the
+    // duration of `CreateJobObjectW`; security attributes are null for default
+    // descriptors.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
     if job.is_null() {
         return Err(());
@@ -442,6 +467,7 @@ fn create_job(
     };
     if let Some(memory_limit) = windows_job_memory_limit(limits) {
         let Ok(memory_limit) = usize::try_from(memory_limit) else {
+            // SAFETY: `job` is a valid non-null handle owned by this function.
             unsafe { CloseHandle(job) };
             return Err(());
         };
@@ -454,6 +480,7 @@ fn create_job(
         match limits.max_pids {
             Some(limit) => {
                 let Ok(limit) = u32::try_from(limit) else {
+                    // SAFETY: `job` is a valid non-null handle owned by this function.
                     unsafe { CloseHandle(job) };
                     return Err(());
                 };
@@ -466,6 +493,7 @@ fn create_job(
         info.basic.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         info.basic.active_process_limit = limit.max(1);
     }
+    // SAFETY: The job handle remains open. The pointer and byte count describe the same initialized repr(C) limits record.
     let applied = unsafe {
         SetInformationJobObject(
             job,
@@ -475,6 +503,7 @@ fn create_job(
         )
     };
     if applied == 0 {
+        // SAFETY: `job` is a valid non-null handle owned by this function.
         unsafe { CloseHandle(job) };
         return Err(());
     }
@@ -485,6 +514,9 @@ fn query_extended_limits(
     job: *mut core::ffi::c_void,
 ) -> Result<JobObjectExtendedLimitInformation, ()> {
     let mut info = std::mem::MaybeUninit::<JobObjectExtendedLimitInformation>::zeroed();
+    // SAFETY: `job` is a valid live Job Object handle; `info` points to valid,
+    // aligned, writable storage of exact byte size `info_size` matching
+    // `JOB_OBJECT_EXTENDED_LIMIT_INFORMATION`.
     let queried = unsafe {
         QueryInformationJobObject(
             job,
@@ -504,6 +536,9 @@ fn query_extended_limits(
 
 fn query_memory_usage(job: *mut core::ffi::c_void) -> Result<JobObjectMemoryUsageInformation, ()> {
     let mut info = std::mem::MaybeUninit::<JobObjectMemoryUsageInformation>::zeroed();
+    // SAFETY: `job` is a valid live Job Object handle; `info` points to valid,
+    // aligned, writable storage of exact byte size `info_size` matching
+    // `JOB_OBJECT_MEMORY_USAGE_INFORMATION`.
     let queried = unsafe {
         QueryInformationJobObject(
             job,
@@ -524,6 +559,8 @@ fn query_memory_usage(job: *mut core::ffi::c_void) -> Result<JobObjectMemoryUsag
 fn open_job_with_access(owner_pid: u32, access: u32) -> Result<*mut core::ffi::c_void, ()> {
     let name_text = windows_job_name(owner_pid);
     let name = wide(OsStr::new(&name_text));
+    // SAFETY: `name` is a valid NUL-terminated UTF-16 slice alive for the
+    // duration of `OpenJobObjectW`; `inherit_handle` is 0.
     let job = unsafe { OpenJobObjectW(access, 0, name.as_ptr()) };
     if job.is_null() { Err(()) } else { Ok(job) }
 }
@@ -574,6 +611,7 @@ fn apply_job_control(
         info.basic.active_process_limit = 0;
     }
     info.basic.limit_flags = flags;
+    // SAFETY: The job handle remains open. The pointer and byte count describe the same initialized repr(C) limits record.
     let applied = unsafe {
         SetInformationJobObject(
             job,
@@ -626,6 +664,7 @@ fn job_control(args: &[String]) -> ExitCode {
     }
     let result = open_job(owner).and_then(|job| {
         let applied = apply_job_control(job, limits, no_children);
+        // SAFETY: `job` is a valid non-null handle owned by this function.
         unsafe { CloseHandle(job) };
         applied
     });
@@ -682,6 +721,7 @@ fn job_terminate(args: &[String]) -> ExitCode {
         // SAFETY: job is a live handle owned by this scope; exit code 75 is
         // the deterministic resource-governance receipt code.
         let result = unsafe { TerminateJobObject(job, 75) };
+        // SAFETY: `job` is a valid non-null handle owned by this function.
         unsafe { CloseHandle(job) };
         result
     });
@@ -702,6 +742,7 @@ fn job_query(args: &[String]) -> ExitCode {
     let outcome = open_job(owner).and_then(|job| {
         let memory = query_memory_usage(job);
         let limits = query_extended_limits(job);
+        // SAFETY: `job` is a valid non-null handle owned by this function.
         unsafe { CloseHandle(job) };
         memory.and_then(|memory| limits.map(|limits| (memory, limits)))
     });
@@ -755,7 +796,7 @@ fn spawn_suspended(
     command_line.push(0);
 
     // The attribute list storage must outlive CreateProcessW.
-    let mut attribute_buffer: Vec<u8> = Vec::new();
+    let mut attribute_buffer: Vec<u64> = Vec::new();
     let capabilities = SecurityCapabilities {
         app_container_sid: sid.unwrap_or(std::ptr::null_mut()),
         capabilities: std::ptr::null_mut(),
@@ -764,15 +805,20 @@ fn spawn_suspended(
     };
     if sid.is_some() {
         let mut size = 0usize;
+        // SAFETY: Passing a null attribute list queries the required buffer
+        // byte size into `mut size` without writing to any list pointer.
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
         if size == 0 {
             return Err(());
         }
-        attribute_buffer = vec![0u8; size];
+        attribute_buffer = vec![0u64; size.div_ceil(std::mem::size_of::<u64>())];
         let attribute_list = attribute_buffer.as_mut_ptr().cast();
+        // SAFETY: `attribute_list` is 8-byte aligned writable storage of at
+        // least `size` bytes matching the queried length for 1 attribute.
         if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut size) } == 0 {
             return Err(());
         }
+        // SAFETY: The list was initialized for one attribute. The capabilities record and SID outlive process creation and list destruction.
         if unsafe {
             UpdateProcThreadAttribute(
                 attribute_list,
@@ -785,6 +831,8 @@ fn spawn_suspended(
             )
         } == 0
         {
+            // SAFETY: `attribute_list` was initialized by
+            // `InitializeProcThreadAttributeList` and is destroyed once here.
             unsafe { DeleteProcThreadAttributeList(attribute_list) };
             return Err(());
         }
@@ -812,8 +860,11 @@ fn spawn_suspended(
             show_window: 0,
             cb_reserved2: 0,
             reserved2: std::ptr::null_mut(),
+            // SAFETY: The scalar selector obtains a borrowed handle. Startup does not transfer its ownership.
             std_input: unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+            // SAFETY: The scalar selector obtains a borrowed handle. Startup does not transfer its ownership.
             std_output: unsafe { GetStdHandle(STD_OUTPUT_HANDLE) },
+            // SAFETY: The scalar selector obtains a borrowed handle. Startup does not transfer its ownership.
             std_error: unsafe { GetStdHandle(STD_ERROR_HANDLE) },
         },
         attribute_list: if extended {
@@ -828,6 +879,12 @@ fn spawn_suspended(
         process_id: 0,
         thread_id: 0,
     };
+    // SAFETY: `application` and `command_line` are valid NUL-terminated UTF-16
+    // buffers (`command_line` is uniquely mutable as required by
+    // `CreateProcessW`); when `extended` is true, `startup.startup.cb` equals
+    // `size_of::<StartupInfoExW>()` and `attribute_list` + `capabilities`
+    // remain alive for the entire call; `&raw mut information` is valid
+    // writable output storage.
     let created = unsafe {
         CreateProcessW(
             application.as_ptr(),
@@ -849,6 +906,7 @@ fn spawn_suspended(
         )
     };
     if extended {
+        // SAFETY: The backing allocation has not moved since initialization. Delete the initialized list once before freeing it.
         unsafe { DeleteProcThreadAttributeList(attribute_buffer.as_mut_ptr().cast()) };
     }
     if created == 0 || information.process.is_null() {
@@ -902,19 +960,33 @@ fn run_confined_with_resources(
         }
         let spawned = spawn_suspended(program, args, appcontainer.then_some(sid))?;
         let outcome = (|| {
+            // SAFETY: `job` and `spawned.process` are valid live Win32 handles
+            // owned by this scope.
             if unsafe { AssignProcessToJobObject(job, spawned.process) } == 0 {
+                // SAFETY: `spawned.process` is a live suspended process owned
+                // by this scope; terminate it before returning failure.
                 unsafe { TerminateProcess(spawned.process, 70) };
                 return Err(());
             }
+            // SAFETY: `spawned.thread` is the valid primary thread handle of
+            // the suspended child spawned above.
             if unsafe { ResumeThread(spawned.thread) } == u32::MAX {
+                // SAFETY: `spawned.process` is a live suspended process owned
+                // by this scope; terminate it before returning failure.
                 unsafe { TerminateProcess(spawned.process, 70) };
                 return Err(());
             }
+            // SAFETY: `spawned.process` is a valid live process handle; wait
+            // until exit before querying its status.
             unsafe { WaitForSingleObject(spawned.process, INFINITE) };
             let mut code = 70;
+            // SAFETY: `spawned.process` is a valid process handle and
+            // `&raw mut code` points to valid writable `u32` storage.
             unsafe { GetExitCodeProcess(spawned.process, &mut code) };
             Ok(code)
         })();
+        // SAFETY: `spawned.thread` and `spawned.process` are valid Win32
+        // handles returned by `CreateProcessW` and closed exactly once here.
         unsafe {
             CloseHandle(spawned.thread);
             CloseHandle(spawned.process);
@@ -922,10 +994,13 @@ fn run_confined_with_resources(
         outcome
     })();
     if !sid.is_null() {
+        // SAFETY: `sid` was returned by `CreateAppContainerProfile` or
+        // `DeriveAppContainerSidFromAppContainerName` and is freed once here.
         unsafe { FreeSid(sid) };
     }
     // Closing the job handle enforces KILL_ON_JOB_CLOSE on every
     // descendant still inside it.
+    // SAFETY: `job` is a valid non-null handle owned by this function.
     unsafe { CloseHandle(job) };
     result
 }
@@ -947,7 +1022,11 @@ fn try_write(path: &Path) -> ExitCode {
         .open(path)
     {
         Ok(_) => {
-            let _ = std::fs::remove_file(path);
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             ExitCode::SUCCESS
         }
         Err(_) => ExitCode::from(1),
@@ -958,7 +1037,9 @@ fn try_write(path: &Path) -> ExitCode {
 fn try_spawn() -> ExitCode {
     match std::process::Command::new(self_exe()).arg("--nop").spawn() {
         Ok(mut child) => {
-            let _ = child.wait();
+            if child.wait().is_err() {
+                eprintln!("orditela wait failed");
+            }
             ExitCode::SUCCESS
         }
         Err(_) => ExitCode::from(1),
@@ -989,7 +1070,9 @@ fn report(name: &str, verdict: bool) -> bool {
         println!("{name}=fail");
     }
     use std::io::Write as _;
-    let _ = std::io::stdout().flush();
+    if std::io::stdout().flush().is_err() {
+        eprintln!("orditela std::io::stdout failed");
+    }
     verdict
 }
 
@@ -1019,10 +1102,13 @@ fn probe_job_memory() -> bool {
                 })
             })
         });
+        // SAFETY: `opened` is a valid Job Object handle owned by this closure
+        // and closed exactly once here.
         unsafe { CloseHandle(opened) };
         result
     });
     let verdict = dynamic_verdict.unwrap_or(false);
+    // SAFETY: `job` is a valid non-null handle owned by this function.
     unsafe { CloseHandle(job) };
     verdict
 }
@@ -1055,7 +1141,9 @@ fn probe() -> ExitCode {
     // Filesystem scope: writes outside the granted root are denied,
     // and the DACL grant really opens the domain root.
     let probe_dir = std::env::temp_dir().join(format!("orditela-winbox-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&probe_dir);
+    if std::fs::create_dir_all(&probe_dir).is_err() {
+        eprintln!("orditela std::fs::create_dir_all failed");
+    }
     let denied = run_confined(
         false,
         None,
@@ -1069,7 +1157,9 @@ fn probe() -> ExitCode {
     .map(|code| code != 0)
     .unwrap_or(false);
     let granted_dir = probe_dir.join("root");
-    let _ = std::fs::create_dir_all(&granted_dir);
+    if std::fs::create_dir_all(&granted_dir).is_err() {
+        eprintln!("orditela std::fs::create_dir_all failed");
+    }
     let granted = run_confined(
         false,
         Some(&granted_dir),
@@ -1085,7 +1175,11 @@ fn probe() -> ExitCode {
     )
     .map(|code| code == 0)
     .unwrap_or(false);
-    let _ = std::fs::remove_dir_all(&probe_dir);
+    if let Err(error) = std::fs::remove_dir_all(&probe_dir)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
+    }
     let fs = report("fs", denied && granted);
 
     // Network denial: a capability-less AppContainer child cannot
@@ -1231,10 +1325,16 @@ pub fn main() -> ExitCode {
                 Ok(mut child) => {
                     println!("child_pid={}", child.id());
                     use std::io::Write as _;
-                    let _ = std::io::stdout().flush();
+                    if std::io::stdout().flush().is_err() {
+                        eprintln!("orditela std::io::stdout failed");
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(60_000));
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if child.kill().is_err() {
+                        eprintln!("orditela kill failed");
+                    }
+                    if child.wait().is_err() {
+                        eprintln!("orditela wait failed");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(_) => ExitCode::from(70),

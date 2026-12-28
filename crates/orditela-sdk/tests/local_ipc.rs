@@ -179,7 +179,7 @@ fn persistent_uds_ipc_streams_env_inherited_confined_tasks_and_survives_client_r
     assert!(!eval.digest.is_empty());
 
     // Wait for the sleep task or cancel it, then drain cleanly.
-    let _ = client3.cancel_task(&yielded_task.task_id);
+    client3.cancel_task(&yielded_task.task_id).unwrap();
     server.shutdown();
 }
 

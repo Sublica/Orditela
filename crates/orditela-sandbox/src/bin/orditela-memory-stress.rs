@@ -47,7 +47,10 @@ fn spawn_child(
     if announce {
         command.arg("--announce-pids");
     }
-    Some(command.spawn().expect("start memory fixture child"))
+    Some(command.spawn().unwrap_or_else(|error| {
+        eprintln!("fixture child failed: {}", error.kind());
+        std::process::exit(70)
+    }))
 }
 
 fn main() -> ExitCode {
@@ -71,8 +74,10 @@ fn main() -> ExitCode {
     let mut child = spawn_child(child_mib, grandchild_mib, announce);
     let retained = allocate_mib(mib);
     std::hint::black_box(&retained);
-    if let Some(child) = child.as_mut() {
-        let _ = child.wait();
+    if let Some(child) = child.as_mut()
+        && child.wait().is_err()
+    {
+        return ExitCode::FAILURE;
     }
     loop {
         std::hint::black_box(&retained);

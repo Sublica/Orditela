@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Live macOS process-tree memory enforcement acceptance. The workload is
 //! real: a parent retains anonymous pages while its child and grandchild do
 //! the same. The guard must measure all three generations, duty-cycle the

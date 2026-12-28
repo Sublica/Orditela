@@ -68,7 +68,11 @@ pub struct AdpServer {
 impl AdpServer {
     /// Bind the inspection socket and start serving `shared`.
     pub fn start(socket: &Path, shared: Arc<Shared>) -> std::io::Result<Self> {
-        let _ = std::fs::remove_file(socket);
+        if let Err(error) = std::fs::remove_file(socket)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
         let listener = UnixListener::bind(socket)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let accept = {
@@ -83,7 +87,9 @@ impl AdpServer {
                     };
                     let shared = shared.clone();
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &shared);
+                        if serve(stream, &shared).is_err() {
+                            eprintln!("ADP session closed with error");
+                        }
                     });
                 }
             })
@@ -105,11 +111,19 @@ impl AdpServer {
 impl Drop for AdpServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.socket.to_str().map(UnixStream::connect);
-        if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+        if UnixStream::connect(&self.socket).is_err() {
+            eprintln!("ADP listener already closed");
         }
-        let _ = std::fs::remove_file(&self.socket);
+        if let Some(accept) = self.accept.take()
+            && accept.join().is_err()
+        {
+            eprintln!("worker thread panicked");
+        }
+        if let Err(error) = std::fs::remove_file(&self.socket)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
     }
 }
 
@@ -212,7 +226,9 @@ impl AdpServer {
                         Ok(stream) => {
                             let shared = shared.clone();
                             std::thread::spawn(move || {
-                                let _ = serve(stream, &shared);
+                                if serve(stream, &shared).is_err() {
+                                    eprintln!("ADP session closed with error");
+                                }
                             });
                         }
                         Err(error) if RETRYABLE.contains(&error.raw_os_error().unwrap_or(-1)) => {
@@ -246,7 +262,9 @@ impl Drop for AdpServer {
             let _ = relay.wait();
         }
         if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+            if accept.join().is_err() {
+                eprintln!("worker thread panicked");
+            }
         }
     }
 }
@@ -272,7 +290,11 @@ fn serve<S: Read + Write>(mut stream: S, shared: &Arc<Shared>) -> std::io::Resul
                 }
             }
             ["TREE"] => {
-                let snapshot = shared.tree.lock().unwrap().snapshot();
+                let snapshot = shared
+                    .tree
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot();
                 for frame in &snapshot {
                     let parent = frame
                         .parent
@@ -302,14 +324,23 @@ fn serve<S: Read + Write>(mut stream: S, shared: &Arc<Shared>) -> std::io::Resul
             }
             ["TRACE", after] => {
                 let after: u64 = after.parse().unwrap_or(0);
-                for span in shared.spans.lock().unwrap().after(after) {
+                for span in shared
+                    .spans
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .after(after)
+                {
                     write_line(reader.get_mut(), &span.encode())?;
                 }
                 write_line(reader.get_mut(), "END")?;
             }
             ["WATCH"] => {
                 let (sender, recv) = std::sync::mpsc::channel();
-                shared.watchers.lock().unwrap().push(sender);
+                shared
+                    .watchers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(sender);
                 watching = true;
                 receiver = Some(recv);
                 // Replay nothing; WATCH is live-only after subscribe.
@@ -344,7 +375,12 @@ fn serve<S: Read + Write>(mut stream: S, shared: &Arc<Shared>) -> std::io::Resul
                 }
             }
             ["REPLAY"] => {
-                for (id, effect) in shared.spans.lock().unwrap().trace() {
+                for (id, effect) in shared
+                    .spans
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .trace()
+                {
                     let (state, payload) = match &effect {
                         Effect::Settled(receipt) => ("settled", hex_encode(&receipt.outcome)),
                         Effect::InDoubt(_) => ("indoubt", "-".to_owned()),

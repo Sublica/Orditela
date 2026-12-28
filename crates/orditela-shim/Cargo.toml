@@ -21,3 +21,6 @@ tempfile = "3.27"
 [[bin]]
 name = "orditela-shim"
 path = "src/main.rs"
+
+[lints]
+workspace = true

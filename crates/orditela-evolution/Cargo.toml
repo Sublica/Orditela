@@ -12,3 +12,6 @@ orditela-policy-ir = { path = "../orditela-policy-ir" }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 wasmi = { version = "2.0.0", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
+
+[lints]
+workspace = true

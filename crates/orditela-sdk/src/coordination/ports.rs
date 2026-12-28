@@ -553,6 +553,10 @@ fn settle_on(ac: &mut Pipe, grant: &Value, state: &str, receipt: &Value) -> io::
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions report failures, io::Result propagates fixture setup errors"
+)]
 mod tests {
     use super::*;
 

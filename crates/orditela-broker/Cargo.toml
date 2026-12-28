@@ -12,3 +12,6 @@ orditela-sandbox = { path = "../orditela-sandbox" }
 
 [dev-dependencies]
 tempfile = "3.27"
+
+[lints]
+workspace = true

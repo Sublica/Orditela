@@ -250,7 +250,9 @@ impl Task {
     }
     fn view(&self) -> Result<Value> {
         let mut data = serde_json::to_value(self)?;
-        data.as_object_mut().unwrap().remove("payload");
+        data.as_object_mut()
+            .ok_or_else(|| Error::other("invalid task"))?
+            .remove("payload");
         Ok(data)
     }
 }

@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Windows confinement conformance: a real `orditela-winbox` confiner
 //! must keep a placed child inside its declared `Isolation` — writes
 //! confined to the domain root, no network, no child processes, and a
@@ -119,7 +120,10 @@ fn confined_child_cannot_spawn_processes() {
 /// Environment custody: the ambient variable never crosses into the
 /// confined child; the domain's explicit map does.
 #[test]
+#[allow(unsafe_code)]
 fn confined_child_sees_only_the_domain_environment() {
+    // SAFETY: This test is compiled only on Windows, where set_var supports
+    // concurrent callers. The name and value contain no NUL or '='.
     unsafe {
         std::env::set_var("ORDITELA_WINBOX_AMBIENT", "1");
     }
@@ -157,10 +161,12 @@ fn confined_child_sees_only_the_domain_environment() {
 /// Resource eviction opens the job with termination rights and terminates the
 /// complete job tree, including descendants spawned by the confined payload.
 #[test]
+#[allow(unsafe_code)]
 fn job_terminate_ends_the_complete_job_tree() {
     use std::io::{BufRead, BufReader};
 
     #[link(name = "kernel32")]
+    // SAFETY: The declarations use the Win32 system ABI, pointer-sized handles and fixed-width DWORD/BOOL fields.
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
         fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
@@ -170,6 +176,9 @@ fn job_terminate_ends_the_complete_job_tree() {
     fn process_alive(pid: u32) -> bool {
         const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         const STILL_ACTIVE: u32 = 259;
+        // SAFETY: `OpenProcess` takes only scalar arguments and returns null on
+        // failure; when non-null, `&raw mut code` points to valid writable `u32`
+        // storage and `process` is closed exactly once via `CloseHandle`.
         unsafe {
             let process = OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid);
             if process.is_null() {

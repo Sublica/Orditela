@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Execution tree, algebraic effect handler stack and the durable
 //! Yield/Resume state machine exercised end to end in memory: suspension
 //! releases the worker slot, restart reads the committed checkpoint, and

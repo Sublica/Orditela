@@ -98,8 +98,14 @@ fn unlinking_home_causes_shim_to_self_exit_within_two_seconds() {
             break status;
         }
         if unlink_at.elapsed() >= Duration::from_secs(2) {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Err(e) = child.kill()
+                && e.kind() != std::io::ErrorKind::InvalidInput
+            {
+                eprintln!("test termination failed: {}", e.kind());
+            }
+            if child.wait().is_err() {
+                eprintln!("test child reap failed");
+            }
             panic!("orditela-shim serve failed to self-exit within 2s after --home deletion");
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -347,7 +353,7 @@ fn darwin_host_memory_and_idle_governor_spawn_zero_subprocesses() {
     };
     let domain = Domain::read_only();
     for _ in 0..20 {
-        let _ = adapter.enforces(spec, &domain);
+        assert!(adapter.enforces(spec, &domain).is_ok());
     }
     let guard_invocations = fs::read_to_string(&counter_file)
         .unwrap_or_default()

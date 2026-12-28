@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! A second embedder composed only of public contracts. Every port below is
 //! implemented in memory — no private module, database, driver or fixture is
 //! imported — and the scenarios exercise dispatch, revocation, recovery,

@@ -1,3 +1,4 @@
+#![cfg(test)]
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;

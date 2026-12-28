@@ -125,7 +125,11 @@ impl Session {
 
     /// Operate on the execution tree under the session lock.
     pub fn with_tree<T>(&self, f: impl FnOnce(&mut FrameTree) -> T) -> T {
-        f(&mut self.shared.tree.lock().unwrap())
+        f(&mut self
+            .shared
+            .tree
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// Perform `request` through the manifest's permitted handler
@@ -208,10 +212,14 @@ impl Session {
         };
         let context = shared.ids.child(&parent);
         let effect = perform.id.clone();
-        shared.planes.lock().unwrap().send(
-            shared.manifest.name.clone(),
-            Control::Performed(effect.clone()),
-        );
+        shared
+            .planes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send(
+                shared.manifest.name.clone(),
+                Control::Performed(effect.clone()),
+            );
         let mut trace_h = TraceHandler::<E>::new(context, parent.span, shared.clone());
         let mut steer_h = SteerHandler::<E>::new(shared.steer.clone());
         let mut ceiling = CeilingHandler::<E>::new(shared.manifest.ceiling);
@@ -226,7 +234,7 @@ impl Session {
         shared
             .planes
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .send(shared.manifest.name.clone(), Control::Resolved(effect));
         Ok(outcome)
     }
@@ -269,18 +277,22 @@ fn kind_name(kind: EffectKind) -> &'static str {
 }
 
 fn record_span(shared: &Shared, span: SpanRecord) -> u64 {
-    let seq = shared.spans.lock().unwrap().record(span.clone());
+    let seq = shared
+        .spans
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(span.clone());
     let mut span = span;
     span.seq = seq;
     shared
         .planes
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .produce(shared.manifest.name.clone(), span.clone());
     shared
         .watchers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|sink| sink.send(span.clone()).is_ok());
     seq
 }
@@ -289,12 +301,12 @@ fn broadcast_close(shared: &Shared, span: SpanRecord) {
     shared
         .planes
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .produce(shared.manifest.name.clone(), span.clone());
     shared
         .watchers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|sink| sink.send(span.clone()).is_ok());
 }
 
@@ -362,7 +374,11 @@ impl<E> EffectHandler<Vec<u8>, Vec<u8>> for TraceHandler<E> {
                 .attributes
                 .insert("outcome".to_owned(), cap::hex_encode(&payload));
         }
-        self.shared.spans.lock().unwrap().close(seq, &closed);
+        self.shared
+            .spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close(seq, &closed);
         broadcast_close(&self.shared, closed);
         outcome
     }

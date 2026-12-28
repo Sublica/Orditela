@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Driver conformance corpus: both wire dialects run the identical
 //! scenarios — version and capability negotiation, conservative handling
 //! of unprovable terminal states, and in-doubt recovery by the original

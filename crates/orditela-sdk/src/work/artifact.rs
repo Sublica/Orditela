@@ -275,8 +275,11 @@ pub mod files {
 
     impl Drop for Stage {
         fn drop(&mut self) {
-            if self.clean {
-                let _ = unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
+            if self.clean
+                && let Err(error) = unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty())
+                && error != rustix::io::Errno::NOENT
+            {
+                eprintln!("stage cleanup failed: {error}");
             }
         }
     }

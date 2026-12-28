@@ -57,6 +57,7 @@ function hex(bytes: Uint8Array): string {
 }
 
 function unhex(text: string): Uint8Array {
+  if (!/^(?:[0-9a-f]{2})*$/.test(text)) throw new BridgeError("invalid hex payload");
   const bytes = new Uint8Array(text.length / 2);
   for (let at = 0; at < text.length; at += 2) {
     bytes[at / 2] = parseInt(text.slice(at, at + 2), 16);
@@ -67,8 +68,8 @@ function unhex(text: string): Uint8Array {
 /** A newline-delimited channel over the bridge child's stdout. */
 class Lines {
   private ready: string[] = [];
-  private waiting: ((line: string) => void)[] = [];
-  private failed: ((error: unknown) => void)[] = [];
+  private waiting: { resolve: (line: string) => void; reject: (error: Error) => void }[] = [];
+  private failure?: Error;
   private rest = "";
 
   constructor(stream: Readable) {
@@ -79,19 +80,25 @@ class Lines {
       while (split >= 0) {
         const line = this.rest.slice(0, split);
         this.rest = this.rest.slice(split + 1);
-        if (this.waiting.length > 0) {
-          this.waiting.shift()!(line);
+        const waiter = this.waiting.shift();
+        if (waiter) {
+          waiter.resolve(line);
         } else {
           this.ready.push(line);
         }
         split = this.rest.indexOf("\n");
       }
     });
-    stream.on("error", (error: Error) => {
-      for (const reject of this.failed.splice(0)) {
-        reject(error);
-      }
-    });
+    stream.once("error", error => this.finish(error));
+    stream.once("end", () => this.finish());
+    stream.once("close", () => this.finish());
+  }
+
+  finish(error: Error = new BridgeError("bridge stream closed")): void {
+    if (this.failure) return;
+    this.failure = error;
+    this.rest = "";
+    for (const waiter of this.waiting.splice(0)) waiter.reject(error);
   }
 
   next(): Promise<string> {
@@ -99,9 +106,9 @@ class Lines {
     if (line !== undefined) {
       return Promise.resolve(line);
     }
+    if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
-      this.waiting.push(resolve);
-      this.failed.push(reject);
+      this.waiting.push({ resolve, reject });
     });
   }
 }
@@ -115,6 +122,7 @@ export class Bridge {
   private constructor(child: ChildProcess, input: Writable, lines: Lines) {
     this.child = child;
     this.input = input;
+    input.on("error", error => lines.finish(error));
     this.lines = lines;
   }
 
@@ -128,7 +136,7 @@ export class Bridge {
       child.once("error", reject);
       child.once("spawn", () => {
         resolve(
-          new Bridge(child, child.stdin!, new Lines(child.stdout!)),
+          new Bridge(child, child.stdin, new Lines(child.stdout)),
         );
       });
     });
@@ -136,6 +144,7 @@ export class Bridge {
 
   /** Terminates the bridge child. */
   async close(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
     this.input.end();
     await new Promise<void>((resolve) => {
       this.child.once("exit", () => resolve());
@@ -200,10 +209,11 @@ export class Bridge {
       for (;;) {
         const line = await this.lines.next();
         const parts = line.split(" ");
-        if (parts.length === 5 && parts[0] === "DISPATCH") {
-          await this.dispatch(parts);
-        } else if (parts.length >= 2 && parts[0] === "SETTLED") {
-          return unhex(parts[1]);
+        const [tag, first, name, effect, data] = parts;
+        if (tag === "DISPATCH" && parts.length === 5 && first !== undefined && name !== undefined && effect !== undefined && data !== undefined) {
+          await this.dispatch(first, name, effect, data);
+        } else if (first !== undefined && parts.length === 2 && tag === "SETTLED") {
+          return unhex(first);
         } else if (parts[0] === "DENIED") {
           throw new BridgeError("effect denied");
         } else if (parts.length === 2 && parts[0] === "YIELDED") {
@@ -218,16 +228,15 @@ export class Bridge {
   }
 
   /** Answers one DISPATCH relay by invoking the mounted handler. */
-  private async dispatch(parts: string[]): Promise<void> {
-    const dseq = parts[1];
-    const name = new TextDecoder().decode(unhex(parts[2]));
-    const payload = unhex(parts[4]);
+  private async dispatch(dseq: string, rawName: string, kind: string, data: string): Promise<void> {
+    const name = new TextDecoder().decode(unhex(rawName));
+    const payload = unhex(data);
     const handler = this.handlers.get(name);
     if (handler === undefined) {
       this.send(`DENY ${dseq}`);
       return;
     }
-    const answer = await handler(parts[3], payload);
+    const answer = await handler(kind, payload);
     if (answer.kind === "deny") {
       this.send(`DENY ${dseq}`);
     } else {

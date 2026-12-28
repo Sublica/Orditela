@@ -33,7 +33,7 @@ fn session(host: &mut LocalHost) -> io::Result<Runtime<&mut LocalHost>> {
     let mut runtime = Runtime::new(host);
     runtime.request(
         json!({"op":"open","domain":DOMAIN,"channels":[KIND],"allowed":[KIND],
-        "ceiling":orditela_sdk::kind_from_tag(KIND).unwrap().bit()}),
+        "ceiling":orditela_sdk::kind_from_tag(KIND).ok_or_else(|| error("invalid_effect_kind"))?.bit()}),
         |_| None,
     )?;
     Ok(runtime)

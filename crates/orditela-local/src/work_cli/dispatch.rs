@@ -116,7 +116,9 @@ fn cancel_one(dir: &Path, owner: &mut Owner, i: usize) -> Result<()> {
     if task["state"] == "in_doubt"
         && let Ok(socket) = contact(dir, run)
     {
-        let _ = socket.send(&[1]);
+        socket
+            .send(&[1])
+            .map_err(|_| "control_channel_unconfirmed")?;
     }
     Ok(())
 }
@@ -184,17 +186,17 @@ impl Monitor {
             // pollable even while the private pipe waits for a reply or exit.
             if std::thread::Builder::new()
                 .spawn(move || {
-                    let _ = send.send(coordination::renew(&path, &original));
+                    if send.send(coordination::renew(&path, &original)).is_err() { /* owner stopped waiting */ }
                 })
                 .is_err()
             {
                 return "renewal_failed";
             }
-            self.renewal = Some(recv);
+            let pending = self.renewal.insert(recv);
             let renewed = tokio::select! {
                 biased;
                 _=tokio::time::sleep(left)=>return "lease_expired",
-                result=self.renewal.as_mut().unwrap()=>result,
+                result=pending=>result,
             };
             self.renewal = None;
             match renewed {
@@ -405,7 +407,9 @@ pub(super) fn lookup(dir: &Path, owner: &mut Owner, index: usize) -> Result<()> 
         if let Some(run) = action.run
             && let Ok(socket) = contact(dir, run)
         {
-            let _ = socket.send(&[2]);
+            socket
+                .send(&[2])
+                .map_err(|_| "control_channel_unconfirmed")?;
         }
         return Ok(());
     }
@@ -566,7 +570,11 @@ pub(super) fn file_claim(
     owner.save()?;
     let result = claim(dir, owner, input, index, &view, Some((payload, access)));
     drop(socket);
-    let _ = std::fs::remove_file(path);
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
+    }
     result?;
     let a = &owner.work.actions[index];
     if a.grant.as_ref().is_none_or(|g| {
@@ -629,11 +637,19 @@ pub(super) fn dispatch(dir: &Path, input: &Value, ack: bool) -> Result<Value> {
     };
     let grant = if intent.is_some() {
         if let Err(reason) = claim(dir, &mut owner, input, index, &work, None) {
-            let _ = std::fs::remove_file(path);
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             return Err(reason);
         }
         if let Err(reason) = coordination::current(&owner.work, index, dir, false) {
-            let _ = std::fs::remove_file(path);
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             close_unsent(dir, &mut owner, index, run, "unsent")?;
             return Err(reason);
         }
@@ -711,13 +727,16 @@ pub(super) fn dispatch(dir: &Path, input: &Value, ack: bool) -> Result<Value> {
             let mut result = result.unwrap_or_else(|reason| {
                 let cancelled =
                     matches!(reason.as_str(), "agent_stopped" | "revoked_before_launch");
-                let code = (!reason.is_empty()
+                let code = if !reason.is_empty()
                     && reason.len() <= 64
                     && reason
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
-                .then_some(reason.as_str())
-                .unwrap_or("turn_failed");
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    reason.as_str()
+                } else {
+                    "turn_failed"
+                };
                 json!({"failed":true,"code":code,"retryable":false,"cancellationObserved":cancelled,
                 "stopped":cancelled && cleanup.is_none()})
             });
@@ -767,7 +786,11 @@ pub(super) fn dispatch(dir: &Path, input: &Value, ack: bool) -> Result<Value> {
             .event("cleanup_confirmed", json!({"id":id,"run":run}))?;
         owner.save()?;
     }
-    let _ = std::fs::remove_file(path);
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
+    }
     owner.settle(dir)?;
     if let Some(error) = error {
         return Err(error.into());

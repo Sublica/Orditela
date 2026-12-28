@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Live-restore acceptance: a synthetic host spawns a detached
 //! `orditela-shim` daemon and exits for real; the daemon keeps running
 //! its long workload, a fresh host discovers it by scanning the shim
@@ -46,7 +47,11 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(error) = std::fs::remove_dir_all(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
     }
 }
 
@@ -54,8 +59,12 @@ struct DaemonChild(Child);
 
 impl Drop for DaemonChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.0.kill().is_err() {
+            eprintln!("test shim already exited");
+        }
+        if self.0.wait().is_err() {
+            eprintln!("test shim reap failed");
+        }
     }
 }
 
@@ -87,10 +96,14 @@ fn wait_for_shim(dir: &Path) -> Descriptor {
 
 fn kill_shim(dir: &Path) {
     if let Some(descriptor) = discover(dir).first() {
-        let _ = Command::new("/bin/kill")
-            .arg("-9")
-            .arg(descriptor.pid.to_string())
-            .status();
+        assert!(
+            Command::new("/bin/kill")
+                .arg("-9")
+                .arg(descriptor.pid.to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 }
 

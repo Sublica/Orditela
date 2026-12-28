@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Sterile standby acceptance: preheated workers are specialized
 //! one-way — they permanently leave the pool, inherit exactly the
 //! domain's environment under confinement, run their workload in place,
@@ -114,7 +115,7 @@ fn specialization_is_one_way_and_never_recycled_across_domains() {
         use std::io::Read as _;
         let mut stdout = String::new();
         if let Some(pipe) = worker.child_mut().stdout.as_mut() {
-            let _ = pipe.read_to_string(&mut stdout);
+            pipe.read_to_string(&mut stdout).unwrap();
         }
         worker.wait().unwrap();
         stdout
@@ -142,7 +143,7 @@ fn specialization_is_one_way_and_never_recycled_across_domains() {
     let fresh_pid = worker.id();
     assert_ne!(fresh_pid, pid_a);
     assert_ne!(fresh_pid, pid_b);
-    let _ = worker.wait();
+    worker.wait().unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -166,6 +167,6 @@ fn refused_placement_leaves_the_pool_sterile() {
     let mut worker = pool
         .specialize(&adapter, spec, &domain, &echo("after-refusal"))
         .unwrap();
-    let _ = worker.wait();
+    worker.wait().unwrap();
     assert!(pool.is_empty());
 }

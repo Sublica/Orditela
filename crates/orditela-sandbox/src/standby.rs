@@ -65,8 +65,14 @@ impl Drop for Worker {
     /// Destruction, not recycling: a dropped specialized worker is
     /// killed and reaped — the pool never gets it back.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = self.child.kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            eprintln!("child termination failed: {}", error.kind());
+        }
+        if let Err(error) = self.child.wait() {
+            eprintln!("child reap failed: {}", error.kind());
+        }
     }
 }
 
@@ -89,8 +95,14 @@ impl Standby {
                 Ok(child) => sterile.push_back(child),
                 Err(_error) => {
                     for mut orphan in sterile {
-                        let _ = orphan.kill();
-                        let _ = orphan.wait();
+                        if let Err(error) = orphan.kill()
+                            && error.kind() != std::io::ErrorKind::InvalidInput
+                        {
+                            eprintln!("child termination failed: {}", error.kind());
+                        }
+                        if let Err(error) = orphan.wait() {
+                            eprintln!("child reap failed: {}", error.kind());
+                        }
                     }
                     return Err(Refusal::Spawn);
                 }
@@ -149,8 +161,14 @@ impl Standby {
                 Ok(Worker { child, control })
             }
             Some(Err(_)) | None => {
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Err(error) = child.kill()
+                    && error.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    eprintln!("child termination failed: {}", error.kind());
+                }
+                if let Err(error) = child.wait() {
+                    eprintln!("child reap failed: {}", error.kind());
+                }
                 Err(Refusal::Spawn)
             }
         }

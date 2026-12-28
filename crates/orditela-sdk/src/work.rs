@@ -11,7 +11,7 @@ pub use artifact::files::{source, verify_source};
 pub use artifact::sha256;
 
 pub fn digest<T: Serialize>(value: &T) -> String {
-    sha256(&serde_json::to_vec(value).expect("JSON value"))
+    sha256(&serde_json::to_vec(value).unwrap_or_else(|e| unreachable!("non-JSON work record: {e}")))
 }
 
 pub fn action<'a>(work: &'a Value, id: &str) -> Result<&'a Value> {
@@ -277,9 +277,9 @@ impl Work {
         for (a, action) in self
             .actions
             .iter()
-            .zip(value["actions"].as_array_mut().unwrap())
+            .zip(value["actions"].as_array_mut().ok_or("invalid_work")?)
         {
-            let object = action.as_object_mut().unwrap();
+            let object = action.as_object_mut().ok_or("invalid_work")?;
             object.insert("reconciliationPending".into(), json!(a.reconciliation()));
             object.remove("grant");
             object.remove("executionGrant");

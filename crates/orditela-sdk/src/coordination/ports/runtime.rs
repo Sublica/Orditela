@@ -186,9 +186,21 @@ pub(super) fn initialize_store(db: &Path) -> io::Result<()> {
         TEMP_STORE_ID.fetch_add(1, Ordering::Relaxed)
     ));
     let cleanup = |tmp: &Path| {
-        let _ = fs::remove_file(tmp);
-        let _ = fs::remove_file(format!("{}-wal", tmp.display()));
-        let _ = fs::remove_file(format!("{}-shm", tmp.display()));
+        if let Err(error) = fs::remove_file(tmp)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
+        if let Err(error) = fs::remove_file(format!("{}-wal", tmp.display()))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
+        if let Err(error) = fs::remove_file(format!("{}-shm", tmp.display()))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
     };
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -392,23 +404,13 @@ fn finish_actor_state(snapshot: &mut Value, command: &Value, target: &str, succe
     }
     if success {
         let completed = json!(state);
-        if snapshot["completedStates"]
-            .as_array()
-            .is_some_and(|states| !states.contains(&completed))
-        {
-            snapshot["completedStates"]
-                .as_array_mut()
-                .expect("completedStates array")
-                .push(completed);
-        }
-        if snapshot["completedStates"]
-            .as_array()
-            .is_some_and(|states| !states.iter().any(|current| current == target))
-        {
-            snapshot["completedStates"]
-                .as_array_mut()
-                .expect("completedStates array")
-                .push(json!(target));
+        if let Some(states) = snapshot["completedStates"].as_array_mut() {
+            if !states.contains(&completed) {
+                states.push(completed);
+            }
+            if !states.iter().any(|current| current == target) {
+                states.push(json!(target));
+            }
         }
     }
     snapshot["stateVisits"][target] = json!(1);
@@ -639,7 +641,7 @@ fn initial_snapshot(
             ]
         }},
         "cancelRequested": false,
-        "commands": {required(&command, "id").expect("generated command id"): command},
+        "commands": {command_id: command},
         "completedStates": [],
         "contextId": context,
         "definitionDigest": revision,
@@ -661,8 +663,6 @@ fn initial_snapshot(
         "stateVisits": {"assigned": 1},
         "status": "running",
     });
-    let command =
-        snapshot["commands"][command["id"].as_str().expect("generated command id")].clone();
     (snapshot, command)
 }
 

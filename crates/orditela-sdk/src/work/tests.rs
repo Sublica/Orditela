@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use artifact::{files, sha256};
 use std::fs;

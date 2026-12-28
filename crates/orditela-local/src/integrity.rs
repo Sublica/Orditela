@@ -129,7 +129,11 @@ pub fn hash_provider(name: &str) -> io::Result<(&'static str, Hash)> {
 /// another provider instead of changing these consumers.
 pub fn register(registry: &mut Registry) -> io::Result<()> {
     let hash: Hash = registry.get("hash")?;
-    let provider = registry.entries().find(|(k, _)| *k == "hash").unwrap().1;
+    let provider = registry
+        .entries()
+        .find(|(k, _)| *k == "hash")
+        .ok_or_else(|| io::Error::other("hash provider unavailable"))?
+        .1;
     let manifest = Capability::new(move |root| render(root, &hash));
     registry.register("manifest", "sorted-source-v1", manifest.clone())?;
     let render = manifest.clone();

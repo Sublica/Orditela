@@ -218,13 +218,7 @@ impl fmt::Display for EvaluationError {
 impl std::error::Error for EvaluationError {}
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = sha2::Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 fn saturating_add_many(values: impl IntoIterator<Item = u64>) -> u64 {
@@ -428,7 +422,7 @@ impl Decision {
             peak_memory_bytes: self.peak_memory_bytes,
             steps: self.steps,
         })
-        .expect("decision values are always serializable")
+        .unwrap_or_else(|error| unreachable!("invalid decision serialization invariant: {error}"))
     }
 }
 
@@ -739,7 +733,7 @@ impl Verifier {
             ]));
         }
         let required_memory = u64::try_from(required_memory_wide)
-            .expect("an admitted memory bound fits in the memory budget type");
+            .map_err(|_| shape_error("memory bound exceeds u64"))?;
 
         Ok(AdmittedGraph {
             fingerprint: sha256_hex(&graph.canonical_bytes()),
@@ -873,22 +867,27 @@ fn check_types(graph: &Graph, order: &[NodeId]) -> Result<BTreeMap<NodeId, Type>
     let mut types = BTreeMap::new();
     for id in order {
         let node = &graph.nodes[id];
-        let ty = |dependency: &str| types.get(dependency).expect("topological dependency type");
+        let ty = |dependency: &str| {
+            types.get(dependency).ok_or_else(|| {
+                Diagnostic::new(DiagnosticCode::UnknownNode, "missing dependency type")
+                    .at(id.clone())
+            })
+        };
         let output = match &node.op {
             Op::Input { input } => graph.inputs[input].ty.clone(),
             Op::Const { value } => value.ty(),
             Op::Not { input } => {
-                require_type(id, ty(input), &Type::Bool, "not operand")?;
+                require_type(id, ty(input)?, &Type::Bool, "not operand")?;
                 Type::Bool
             }
             Op::And { inputs } | Op::Or { inputs } => {
                 for dependency in inputs {
-                    require_type(id, ty(dependency), &Type::Bool, "boolean operand")?;
+                    require_type(id, ty(dependency)?, &Type::Bool, "boolean operand")?;
                 }
                 Type::Bool
             }
             Op::Eq { left, right } | Op::Ne { left, right } => {
-                if ty(left) != ty(right) {
+                if ty(left)? != ty(right)? {
                     return Err(type_error(id, "equality operands must have the same type"));
                 }
                 Type::Bool
@@ -897,7 +896,7 @@ fn check_types(graph: &Graph, order: &[NodeId]) -> Result<BTreeMap<NodeId, Type>
             | Op::Le { left, right }
             | Op::Gt { left, right }
             | Op::Ge { left, right } => {
-                if ty(left) != ty(right) || !matches!(ty(left), Type::Int | Type::Text) {
+                if ty(left)? != ty(right)? || !matches!(ty(left)?, Type::Int | Type::Text) {
                     return Err(type_error(
                         id,
                         "ordered comparison operands must both be int or both be text",
@@ -906,13 +905,13 @@ fn check_types(graph: &Graph, order: &[NodeId]) -> Result<BTreeMap<NodeId, Type>
                 Type::Bool
             }
             Op::If { cond, then, r#else } => {
-                require_type(id, ty(cond), &Type::Bool, "if condition")?;
-                if ty(then) != ty(r#else) {
+                require_type(id, ty(cond)?, &Type::Bool, "if condition")?;
+                if ty(then)? != ty(r#else)? {
                     return Err(type_error(id, "if branches must have the same type"));
                 }
-                ty(then).clone()
+                ty(then)?.clone()
             }
-            Op::First { input } => match ty(input) {
+            Op::First { input } => match ty(input)? {
                 Type::List(element) => (**element).clone(),
                 actual => {
                     return Err(type_error(
@@ -921,7 +920,7 @@ fn check_types(graph: &Graph, order: &[NodeId]) -> Result<BTreeMap<NodeId, Type>
                     ));
                 }
             },
-            Op::Index { input, .. } => match ty(input) {
+            Op::Index { input, .. } => match ty(input)? {
                 Type::List(element) => (**element).clone(),
                 actual => {
                     return Err(type_error(
@@ -930,7 +929,7 @@ fn check_types(graph: &Graph, order: &[NodeId]) -> Result<BTreeMap<NodeId, Type>
                     ));
                 }
             },
-            Op::Len { input } => match ty(input) {
+            Op::Len { input } => match ty(input)? {
                 Type::Text | Type::List(_) => Type::Int,
                 actual => {
                     return Err(type_error(
@@ -939,7 +938,7 @@ fn check_types(graph: &Graph, order: &[NodeId]) -> Result<BTreeMap<NodeId, Type>
                     ));
                 }
             },
-            Op::Get { input, key } => match ty(input) {
+            Op::Get { input, key } => match ty(input)? {
                 Type::Record(fields) => match fields.get(key) {
                     Some(field) => field.clone(),
                     None => {
@@ -1012,11 +1011,15 @@ fn eval_node(
     inputs: &BTreeMap<String, Value>,
     cache: &BTreeMap<NodeId, Value>,
 ) -> Result<Value, EvaluationError> {
-    let get = |dependency: &str| cache.get(dependency).expect("topological dependency value");
+    let get = |dependency: &str| {
+        cache.get(dependency).ok_or_else(|| {
+            evaluation_diag(DiagnosticCode::UnknownNode, id, "missing dependency value")
+        })
+    };
     match op {
         Op::Input { input } => Ok(inputs[input].clone()),
         Op::Const { value } => Ok(value.clone()),
-        Op::Not { input } => match get(input) {
+        Op::Not { input } => match get(input)? {
             Value::Bool(value) => Ok(Value::Bool(!value)),
             _ => Err(evaluation_diag(
                 DiagnosticCode::TypeMismatch,
@@ -1027,7 +1030,7 @@ fn eval_node(
         Op::And { inputs } => {
             let mut result = true;
             for dependency in inputs {
-                match get(dependency) {
+                match get(dependency)? {
                     Value::Bool(value) => result &= *value,
                     _ => {
                         return Err(evaluation_diag(
@@ -1043,7 +1046,7 @@ fn eval_node(
         Op::Or { inputs } => {
             let mut result = false;
             for dependency in inputs {
-                match get(dependency) {
+                match get(dependency)? {
                     Value::Bool(value) => result |= *value,
                     _ => {
                         return Err(evaluation_diag(
@@ -1056,22 +1059,22 @@ fn eval_node(
             }
             Ok(Value::Bool(result))
         }
-        Op::Eq { left, right } => Ok(Value::Bool(value_eq(get(left), get(right)))),
-        Op::Ne { left, right } => Ok(Value::Bool(!value_eq(get(left), get(right)))),
-        Op::Lt { left, right } => Ok(Value::Bool(value_cmp(get(left), get(right)).is_lt())),
-        Op::Le { left, right } => Ok(Value::Bool(value_cmp(get(left), get(right)).is_le())),
-        Op::Gt { left, right } => Ok(Value::Bool(value_cmp(get(left), get(right)).is_gt())),
-        Op::Ge { left, right } => Ok(Value::Bool(value_cmp(get(left), get(right)).is_ge())),
-        Op::If { cond, then, r#else } => match get(cond) {
-            Value::Bool(true) => Ok(get(then).clone()),
-            Value::Bool(false) => Ok(get(r#else).clone()),
+        Op::Eq { left, right } => Ok(Value::Bool(value_eq(get(left)?, get(right)?))),
+        Op::Ne { left, right } => Ok(Value::Bool(!value_eq(get(left)?, get(right)?))),
+        Op::Lt { left, right } => Ok(Value::Bool(value_cmp(get(left)?, get(right)?).is_lt())),
+        Op::Le { left, right } => Ok(Value::Bool(value_cmp(get(left)?, get(right)?).is_le())),
+        Op::Gt { left, right } => Ok(Value::Bool(value_cmp(get(left)?, get(right)?).is_gt())),
+        Op::Ge { left, right } => Ok(Value::Bool(value_cmp(get(left)?, get(right)?).is_ge())),
+        Op::If { cond, then, r#else } => match get(cond)? {
+            Value::Bool(true) => Ok(get(then)?.clone()),
+            Value::Bool(false) => Ok(get(r#else)?.clone()),
             _ => Err(evaluation_diag(
                 DiagnosticCode::TypeMismatch,
                 id,
                 "if condition is not bool",
             )),
         },
-        Op::First { input } => match get(input) {
+        Op::First { input } => match get(input)? {
             Value::List(values) => values.first().cloned().ok_or_else(|| {
                 evaluation_diag(
                     DiagnosticCode::EmptyInput,
@@ -1085,7 +1088,7 @@ fn eval_node(
                 "first input is not a list",
             )),
         },
-        Op::Index { input, index } => match get(input) {
+        Op::Index { input, index } => match get(input)? {
             Value::List(values) => {
                 if *index >= values.len() as u64 {
                     return Err(EvaluationError::new(
@@ -1097,7 +1100,8 @@ fn eval_node(
                         .at(id.to_owned()),
                     ));
                 }
-                let index = usize::try_from(*index).expect("index is bounded by list length");
+                let index = usize::try_from(*index)
+                    .map_err(|_| evaluation_diag(DiagnosticCode::InvalidIr, id, "invalid index"))?;
                 Ok(values[index].clone())
             }
             _ => Err(evaluation_diag(
@@ -1106,7 +1110,7 @@ fn eval_node(
                 "index input is not a list",
             )),
         },
-        Op::Len { input } => match get(input) {
+        Op::Len { input } => match get(input)? {
             Value::Text(text) => Ok(Value::Int(text.len() as i64)),
             Value::List(values) => Ok(Value::Int(values.len() as i64)),
             _ => Err(evaluation_diag(
@@ -1115,7 +1119,7 @@ fn eval_node(
                 "len input is neither text nor a list",
             )),
         },
-        Op::Get { input, key } => match get(input) {
+        Op::Get { input, key } => match get(input)? {
             Value::Record(fields) => fields.get(key).cloned().ok_or_else(|| {
                 evaluation_diag(
                     DiagnosticCode::MissingKey,
@@ -1237,7 +1241,12 @@ fn evaluate_verified(
                 .at(target.clone()),
             ));
         }
-        let value = cache.get(target).expect("verified output node").clone();
+        let value = cache
+            .get(target)
+            .ok_or_else(|| {
+                evaluation_diag(DiagnosticCode::UnknownNode, target, "missing output node")
+            })?
+            .clone();
         let charge = 16u64.saturating_add(value.logical_memory());
         charge_memory(&mut memory, charge, admitted.budget, target)?;
         peak_memory = peak_memory.max(memory);

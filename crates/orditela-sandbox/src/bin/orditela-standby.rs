@@ -33,7 +33,7 @@ fn main() -> ExitCode {
                 use std::os::unix::process::CommandExt as _;
                 // execve in place: fresh image, fresh ASLR, the sterile
                 // helper is gone — the barrier is truly one-way.
-                let _ = confined.exec();
+                eprintln!("standby exec failed: {}", confined.exec().kind());
                 ExitCode::from(70)
             }
             #[cfg(not(unix))]

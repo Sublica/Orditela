@@ -1,3 +1,4 @@
+#![cfg(test)]
 use orditela_core::{
     HostMemoryBudget, HostMemorySample, MemoryAllocation, MemoryBalancer, MemoryControlAction,
     MemoryControlDecision, MemoryControlReason, MemoryHysteresis, MemoryPressure, MemoryUsage,

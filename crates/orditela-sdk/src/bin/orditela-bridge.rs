@@ -90,7 +90,11 @@ fn main() {
     let dseq = Arc::new(AtomicU64::new(0));
     let mut app: Option<App<std::io::Error>> = None;
     loop {
-        let line = match link.lock().unwrap().line() {
+        let line = match link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .line()
+        {
             Ok(Some(line)) => line,
             _ => return,
         };
@@ -130,12 +134,26 @@ fn main() {
                     }) {
                         Ok(name) => name,
                         Err(why) => {
-                            let _ = link.lock().unwrap().emit(&format!("ERR {why}"));
+                            if link
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .emit(&format!("ERR {why}"))
+                                .is_err()
+                            {
+                                return;
+                            }
                             continue;
                         }
                     };
                     let Ok(mask) = u64::from_str_radix(mask, 16) else {
-                        let _ = link.lock().unwrap().emit("ERR bad-mask");
+                        if link
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .emit("ERR bad-mask")
+                            .is_err()
+                        {
+                            return;
+                        }
                         continue;
                     };
                     let link2 = link.clone();
@@ -158,7 +176,14 @@ fn main() {
                         kind_from_tag(kind),
                         unhex(payload),
                     ) else {
-                        let _ = link.lock().unwrap().emit("ERR bad-perform");
+                        if link
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .emit("ERR bad-perform")
+                            .is_err()
+                        {
+                            return;
+                        }
                         continue;
                     };
                     match app.perform(run, attempt, kind, payload) {
@@ -181,7 +206,13 @@ fn main() {
             ["SPANS"] => match &app {
                 Some(app) => {
                     let mut out = String::new();
-                    for span in app.shared().spans.lock().unwrap().spans() {
+                    for span in app
+                        .shared()
+                        .spans
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .spans()
+                    {
                         out.push_str(&span.encode());
                         out.push('\n');
                     }
@@ -199,12 +230,24 @@ fn main() {
                 None => "ERR not-admitted".to_owned(),
             },
             ["QUIT"] => {
-                let _ = link.lock().unwrap().emit("END");
+                if link
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .emit("END")
+                    .is_err()
+                {
+                    return;
+                }
                 return;
             }
             _ => "ERR unknown-command".to_owned(),
         };
-        if link.lock().unwrap().emit(&reply).is_err() {
+        if link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .emit(&reply)
+            .is_err()
+        {
             return;
         }
     }
@@ -217,7 +260,9 @@ fn dispatch(
     perform: &orditela_core::Perform<Vec<u8>>,
 ) -> std::io::Result<Answer> {
     let seq = dseq.fetch_add(1, Ordering::SeqCst);
-    let link = link.lock().unwrap();
+    let link = link
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     link.emit(&format!(
         "DISPATCH {seq} {} {} {}",
         hex(name.as_bytes()),

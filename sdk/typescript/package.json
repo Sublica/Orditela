@@ -7,6 +7,9 @@
   "exports": {
     ".": "./orditela.ts"
   },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
   "devDependencies": {
     "@types/node": "^24.19.2",
     "typescript": "5.9"

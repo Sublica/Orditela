@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Mixed-version compatibility matrix for the durable stores. A store
 //! written by an older supported binary upgrades additively in place —
 //! every row survives — while a store written by a newer binary, or a

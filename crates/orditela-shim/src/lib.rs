@@ -82,7 +82,11 @@ impl Descriptor {
     /// Forget this shim's descriptor; the endpoint file is removed
     /// separately by the transport teardown.
     pub fn unregister(dir: &Path, id: &str) {
-        let _ = fs::remove_file(Self::file(dir, id));
+        if let Err(error) = fs::remove_file(Self::file(dir, id))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
     }
 }
 

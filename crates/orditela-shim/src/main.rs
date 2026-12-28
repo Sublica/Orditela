@@ -43,6 +43,7 @@ mod pipe {
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
     const ERROR_PIPE_CONNECTED: u32 = 535;
 
+    // SAFETY: The declarations use the Win32 system ABI, pointer-sized handles and fixed-width DWORD/BOOL fields.
     unsafe extern "system" {
         fn CreateNamedPipeW(
             name: *const u16,
@@ -68,6 +69,12 @@ mod pipe {
     /// Bind one instance of the named pipe and block until a client
     /// connects; the connected pipe is returned as an owned `File`.
     pub(crate) fn accept(name: &OsStr) -> io::Result<File> {
+        // SAFETY: `wide(name)` is a valid, aligned, NUL-terminated UTF-16 buffer
+        // that stays alive and unmutated for the full duration of the synchronous
+        // `CreateNamedPipeW` call. Passing null for `security_attributes` requests
+        // the default process security descriptor. The returned handle is checked
+        // against both null and `INVALID_HANDLE_VALUE` immediately below before
+        // any further use.
         let handle = unsafe {
             CreateNamedPipeW(
                 wide(name).as_ptr(),
@@ -83,12 +90,29 @@ mod pipe {
         if handle.is_null() || handle == (-1isize) as *mut core::ffi::c_void {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `handle` was just returned by `CreateNamedPipeW` and verified to
+        // be neither null nor `INVALID_HANDLE_VALUE`, so it is a valid, open,
+        // synchronous named-pipe server handle (`FILE_FLAG_OVERLAPPED` is not set)
+        // owned exclusively by this frame. Passing null for `overlapped` requests
+        // documented synchronous wait semantics.
         let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
+        // SAFETY: Called immediately after `ConnectNamedPipe` returned 0 on
+        // the same thread before any intervening call can overwrite the
+        // thread-local last-error value. `GetLastError` takes no pointers and
+        // has no aliasing preconditions.
         if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
             let error = io::Error::last_os_error();
-            unsafe { File::from_raw_handle(handle) }; // closes the pipe
+            // SAFETY: `handle` is a valid, non-null, non-`INVALID_HANDLE_VALUE`
+            // Win32 pipe handle owned exclusively by this function with no
+            // other wrapper referencing it. Wrapping it in `File` transfers
+            // ownership so `drop` closes the handle via `CloseHandle`.
+            drop(unsafe { File::from_raw_handle(handle) });
             return Err(error);
         }
+        // SAFETY: `handle` is a valid, non-null, non-`INVALID_HANDLE_VALUE`
+        // Win32 pipe handle owned exclusively by this function with no
+        // other wrapper referencing it. Wrapping it in `File` transfers
+        // ownership so `drop` closes the handle via `CloseHandle`.
         Ok(unsafe { File::from_raw_handle(handle) })
     }
 }
@@ -149,7 +173,10 @@ impl State {
 impl Hub {
     /// Persist then broadcast one event under the next sequence number.
     fn emit(&self, effect: &EffectId, kind: EventKind, payload: Vec<u8>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.seq += 1;
         let event = Event {
             seq: state.seq,
@@ -173,7 +200,10 @@ impl Hub {
     /// past the cursor, plus a live subscription unless the workload
     /// already finished.
     fn attach(&self, last_seq: u64) -> (Vec<Event>, Option<Receiver<Event>>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let oldest_in_mem = state.history.front().map(|e| e.seq).unwrap_or(u64::MAX);
         let backlog: Vec<Event> = if state.seq > 0 && last_seq.saturating_add(1) < oldest_in_mem {
             Wal::read_since(&state.wal_dir, last_seq).unwrap_or_else(|_| {
@@ -205,7 +235,11 @@ impl Hub {
     /// and future attaches replay the WAL backlog then `END`.
     fn finish(&self) {
         self.done.store(true, Ordering::SeqCst);
-        self.state.lock().unwrap().watchers.clear();
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .watchers
+            .clear();
     }
 }
 
@@ -231,13 +265,16 @@ fn workload(hub: &Hub, dir: &Path, domain: &str, count: u64) {
     for index in 1..=count {
         if index == middle {
             // The external side effect commits before its reply is lost.
-            if let Ok(mut oracle) = std::fs::OpenOptions::new()
+            if let Err(error) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(dir.join(OUTCOME_LOG))
+                .and_then(|mut oracle| {
+                    oracle.write_all(b"1\n")?;
+                    oracle.sync_data()
+                })
             {
-                let _ = oracle.write_all(b"1\n");
-                let _ = oracle.sync_data();
+                eprintln!("shim outcome persistence unconfirmed: {}", error.kind());
             }
             hub.emit(&run_effect, EventKind::InDoubt, b"reply lost".to_vec());
             // Receipt lookup by the original identity settles it once.
@@ -293,15 +330,24 @@ fn serve<S: Read + Write>(mut stream: S, hub: Arc<Hub>) {
             }
         }
     }
-    let _ = stream.write_all(b"END\n");
-    let _ = stream.flush();
+    if stream
+        .write_all(b"END\n")
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        eprintln!("shim stream closed before END");
+    }
 }
 
 #[cfg(unix)]
 fn run_daemon(dir: &Path, id: &str, domain: &str, count: u64) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let socket = endpoint(dir, id);
-    let _ = std::fs::remove_file(&socket);
+    if let Err(error) = std::fs::remove_file(&socket)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
+    }
     let listener = UnixListener::bind(&socket)?;
     let (wal, history) = Wal::open(dir)?;
     let hub = Arc::new(Hub {
@@ -326,8 +372,14 @@ fn run_daemon(dir: &Path, id: &str, domain: &str, count: u64) -> std::io::Result
         }
     }
     Descriptor::unregister(dir, id);
-    let _ = std::fs::remove_file(&socket);
-    let _ = worker.join();
+    if let Err(error) = std::fs::remove_file(&socket)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
+    }
+    worker
+        .join()
+        .map_err(|_| std::io::Error::other("workload thread panicked"))?;
     Ok(())
 }
 
@@ -355,7 +407,9 @@ fn run_daemon(dir: &Path, id: &str, domain: &str, count: u64) -> std::io::Result
         thread::spawn(move || serve(stream, hub));
     }
     Descriptor::unregister(dir, id);
-    let _ = worker.join();
+    worker
+        .join()
+        .map_err(|_| std::io::Error::other("workload thread panicked"))?;
     Ok(())
 }
 
@@ -508,8 +562,12 @@ fn managed_exec(args: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
             // finalization cannot hang behind an innocent survivor.
             let terminated = governor.terminate_process_tree(1).is_ok();
             if terminated {
-                let _ = governor.wait_process(1);
-                let _ = forwarding.wait();
+                if governor.wait_process(1).is_err() {
+                    eprintln!("orditela wait_process failed");
+                }
+                if forwarding.wait().is_err() {
+                    eprintln!("orditela wait failed");
+                }
             }
             write_budget_receipt(receipt.as_deref(), contract, resident_bytes, &reason)?;
             return Ok(75);
@@ -521,7 +579,9 @@ fn managed_exec(args: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
         {
             let terminated = governor.terminate_process_tree(1).is_ok();
             if terminated {
-                let _ = forwarding.wait();
+                if forwarding.wait().is_err() {
+                    eprintln!("orditela wait failed");
+                }
             }
             write_budget_receipt(
                 receipt.as_deref(),

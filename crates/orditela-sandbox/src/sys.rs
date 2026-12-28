@@ -173,6 +173,7 @@ pub(crate) fn windows_host_memory_status() -> Result<HostMemoryStatus, Refusal> 
     }
 
     #[link(name = "kernel32")]
+    // SAFETY: The declarations use the Win32 system ABI, pointer-sized handles and fixed-width DWORD/BOOL fields.
     unsafe extern "system" {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     }

@@ -266,5 +266,5 @@ impl WasmPolicy {
 /// Deterministic 64-bit condition hash derived from UTF-8 condition text.
 pub fn hash_condition(condition: &str) -> u64 {
     let digest = Sha256::digest(condition.as_bytes());
-    u64::from_le_bytes(digest[..8].try_into().expect("sha256 has at least 8 bytes"))
+    u64::from_le_bytes(digest.as_chunks::<8>().0[0])
 }

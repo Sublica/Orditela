@@ -73,8 +73,12 @@ fn write_proc(path: &str, body: &str) -> Result<(), ()> {
 /// namespace root, granting the capabilities the later namespace and
 /// Landlock steps need.
 fn enter_userns() -> Result<(), ()> {
+    // SAFETY: `geteuid` and `getegid` take no pointers and cannot fail.
     let uid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` takes no pointers and cannot fail.
     let gid = unsafe { libc::getegid() };
+    // SAFETY: `unshare(CLONE_NEWUSER)` takes only a scalar bitmask and
+    // mutates no caller-owned memory.
     check(unsafe { libc::unshare(libc::CLONE_NEWUSER) })?;
     write_proc("/proc/self/setgroups", "deny")?;
     write_proc("/proc/self/gid_map", &format!("0 {gid} 1"))?;
@@ -85,8 +89,13 @@ fn enter_userns() -> Result<(), ()> {
 /// Enter a mount namespace and detach mount propagation so nothing the
 /// confined process mounts leaks back into the shared tree.
 fn enter_mountns() -> Result<(), ()> {
+    // SAFETY: `unshare(CLONE_NEWNS)` takes only a scalar flag and mutates no
+    // caller-owned memory.
     check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
     let root = c"/".as_ptr();
+    // SAFETY: `root` points to a static NUL-terminated C string `"/"`; source,
+    // filesystem type, and data pointers are null as required for a remount
+    // propagation change (`MS_REC | MS_PRIVATE`).
     check(unsafe {
         libc::mount(
             std::ptr::null(),
@@ -100,6 +109,8 @@ fn enter_mountns() -> Result<(), ()> {
 
 /// Enter a network namespace: loopback only, no ambient egress.
 fn enter_netns() -> Result<(), ()> {
+    // SAFETY: `unshare(CLONE_NEWNET)` takes only a scalar flag and mutates no
+    // caller-owned memory.
     check(unsafe { libc::unshare(libc::CLONE_NEWNET) })
 }
 
@@ -107,6 +118,7 @@ fn landlock_ruleset(handled: u64) -> Result<libc::c_int, ()> {
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled,
     };
+    // SAFETY: attr is an initialized repr(C) ruleset record passed with its exact byte size.
     let fd = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
@@ -123,6 +135,9 @@ fn landlock_ruleset(handled: u64) -> Result<libc::c_int, ()> {
 }
 
 fn landlock_abi() -> libc::c_long {
+    // SAFETY: When `LANDLOCK_CREATE_RULESET_VERSION` is set and size is 0, the
+    // kernel contract ignores the null `attr` pointer and returns the ABI
+    // version integer without creating a ruleset fd.
     unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
@@ -135,6 +150,8 @@ fn landlock_abi() -> libc::c_long {
 
 fn landlock_grant(ruleset: libc::c_int, path: &Path, access: u64) -> Result<(), ()> {
     let c_path = cpath(path)?;
+    // SAFETY: `c_path` is a valid, NUL-terminated C string alive for the
+    // duration of `open(2)`.
     let parent = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if parent < 0 {
         return Err(());
@@ -143,6 +160,7 @@ fn landlock_grant(ruleset: libc::c_int, path: &Path, access: u64) -> Result<(), 
         allowed_access: access,
         parent_fd: parent,
     };
+    // SAFETY: both fds are open and rule has the ABI layout for LANDLOCK_RULE_PATH_BENEATH.
     let added = unsafe {
         libc::syscall(
             SYS_LANDLOCK_ADD_RULE,
@@ -152,13 +170,20 @@ fn landlock_grant(ruleset: libc::c_int, path: &Path, access: u64) -> Result<(), 
             0,
         )
     };
+    // SAFETY: `parent` is a valid open fd owned exclusively by this function
+    // and is closed exactly once here.
     unsafe { libc::close(parent) };
     if added == 0 { Ok(()) } else { Err(()) }
 }
 
 fn landlock_restrict(ruleset: libc::c_int) -> Result<(), ()> {
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes only scalar
+    // arguments and dereferences no pointers.
     check(unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
+    // SAFETY: `ruleset` is a valid open Landlock ruleset fd owned by this
+    // function; flags is 0.
     let restricted = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0) };
+    // SAFETY: `ruleset` is closed exactly once after `landlock_restrict_self`.
     unsafe { libc::close(ruleset) };
     if restricted == 0 { Ok(()) } else { Err(()) }
 }
@@ -213,10 +238,13 @@ fn seccomp_deny(denied: &[(libc::c_long, u32)]) -> Result<(), ()> {
     }
     insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
     let mut prog = libc::sock_fprog {
-        len: insns.len() as u16,
+        len: u16::try_from(insns.len()).map_err(|_| ())?,
         filter: insns.as_mut_ptr(),
     };
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes only scalar
+    // arguments and dereferences no pointers.
     check(unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
+    // SAFETY: prog points into the live instruction array, whose checked count fits the kernel field. The syscall copies it synchronously.
     check(unsafe {
         libc::prctl(
             PR_SET_SECCOMP,
@@ -348,7 +376,9 @@ fn setup_cgroup(root: &Path, limits: ResourceLimits) -> Result<(), ()> {
         .map_err(|_| ())
     });
     if outcome.is_err() {
-        let _ = std::fs::remove_dir(&leaf);
+        if std::fs::remove_dir(&leaf).is_err() {
+            eprintln!("orditela std::fs::remove_dir failed");
+        }
     }
     outcome
 }
@@ -390,7 +420,9 @@ fn report(name: &str, outcome: Result<(), ()>) -> bool {
         Ok(()) => println!("{name}=ok"),
         Err(()) => println!("{name}=fail"),
     }
-    let _ = std::io::stdout().flush();
+    if std::io::stdout().flush().is_err() {
+        eprintln!("orditela std::io::stdout failed");
+    }
     outcome.is_ok()
 }
 
@@ -409,6 +441,7 @@ fn probe() -> ExitCode {
         landlock_scope(None).and_then(|()| {
             // Deny-everything scope must now refuse a real open.
             let denied =
+                // SAFETY: The path literal is a static NUL-terminated string. No mode argument is needed for read-only open.
                 unsafe { libc::open(c"/etc/passwd".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if denied < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
                 Ok(())
@@ -420,6 +453,8 @@ fn probe() -> ExitCode {
     report(
         "seccomp",
         seccomp_deny(&[(libc::SYS_getppid, libc::EPERM as u32)]).and_then(|()| {
+            // SAFETY: `SYS_getppid` takes no arguments and dereferences no
+            // pointers; the installed filter returns `-EPERM`.
             let result = unsafe { libc::syscall(libc::SYS_getppid) };
             if result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
                 Ok(())

@@ -28,6 +28,25 @@ use crate::host::{
     HostError, canonicalize_clean, canonicalize_clean_or_self, ensure_private_dir, now_unix_ms,
 };
 
+fn sql_integer(value: impl TryInto<i64>) -> Result<i64, HostError> {
+    value
+        .try_into()
+        .map_err(|_| HostError::Storage("layer value exceeds SQLite integer range".into()))
+}
+
+fn read_count<T: TryFrom<i64, Error = std::num::TryFromIntError>>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    T::try_from(row.get::<_, i64>(index)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
+}
+
 /// Fixed streaming I/O chunk size (64 KiB) guaranteeing `O(1)` heap memory
 /// during CAS ingestion and workspace hashing.
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -262,7 +281,7 @@ impl LayerStore {
         let conn = Connection::open_with_flags(&db_path, open_flags)?;
         #[cfg(unix)]
         {
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
         }
         conn.busy_timeout(Duration::from_millis(5000))?;
         conn.execute_batch(
@@ -366,7 +385,11 @@ impl LayerStore {
         })();
         if let Err(err) = stream_res {
             drop(writer);
-            let _ = fs::remove_file(&tmp_path);
+            if let Err(error) = fs::remove_file(&tmp_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             return Err(err);
         }
         drop(writer);
@@ -374,7 +397,11 @@ impl LayerStore {
         let digest = format!("{:x}", hasher.finalize());
         let blob_path = self.cas_blob_path(&digest);
         if blob_path.is_file() {
-            let _ = fs::remove_file(&tmp_path);
+            if let Err(error) = fs::remove_file(&tmp_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             return Ok((digest, total));
         }
         if let Some(parent) = blob_path.parent() {
@@ -383,9 +410,11 @@ impl LayerStore {
         // Do NOT set `FILE_ATTRIBUTE_READONLY` (via `0o444`) on Windows NTFS:
         // read-only bits block atomic replacement / GC removal with ACCESS_DENIED.
         #[cfg(unix)]
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444))?;
         if let Err(err) = fs::rename(&tmp_path, &blob_path) {
-            let _ = remove_file_force(&tmp_path);
+            if remove_file_force(&tmp_path).is_err() {
+                eprintln!("orditela: remove_file_force failed");
+            }
             if !blob_path.is_file() {
                 return Err(err);
             }
@@ -537,7 +566,9 @@ impl LayerStore {
         for rel in &current_paths {
             if !target_entries.contains_key(rel) {
                 let full = work_dir.join(rel);
-                let _ = remove_file_force(&full);
+                if remove_file_force(&full).is_err() {
+                    eprintln!("orditela: remove_file_force failed");
+                }
                 prune_empty_parents(&work_dir, full.parent());
             }
         }
@@ -570,8 +601,8 @@ impl LayerStore {
                 },
             };
             if needs_restore {
-                if fs::symlink_metadata(&dst).is_ok() {
-                    let _ = remove_file_force(&dst);
+                if fs::symlink_metadata(&dst).is_ok() && remove_file_force(&dst).is_err() {
+                    eprintln!("orditela: remove_file_force failed");
                 }
                 self.materialize_entry(&work_dir, entry)?;
             }
@@ -633,20 +664,23 @@ impl LayerStore {
             policy.failed_ttl
         };
         if ttl.is_zero() {
-            if overlay_root.exists() {
-                let _ = remove_dir_all_force(&overlay_root);
+            if overlay_root.exists() && remove_dir_all_force(&overlay_root).is_err() {
+                eprintln!("orditela: remove_dir_all_force failed");
             }
             self.conn.execute(
                 "UPDATE workspaces SET state='gc_collected', finished_at_ms=?2, retain_until_ms=?2
                  WHERE workspace_id=?1",
-                params![workspace_id, now as i64],
+                params![workspace_id, sql_integer(now)?],
             )?;
         } else {
-            let retain_until = now.saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(0));
+            let retain_until = now.saturating_add(
+                u64::try_from(ttl.as_millis())
+                    .map_err(|_| HostError::InvalidInput("invalid retention".into()))?,
+            );
             self.conn.execute(
                 "UPDATE workspaces SET state='pending_gc', finished_at_ms=?2, retain_until_ms=?3
                  WHERE workspace_id=?1",
-                params![workspace_id, now as i64, retain_until as i64],
+                params![workspace_id, sql_integer(now)?, sql_integer(retain_until)?],
             )?;
         }
         Ok(committed)
@@ -659,7 +693,8 @@ impl LayerStore {
         &mut self,
         active_ids: &BTreeSet<String>,
     ) -> Result<usize, HostError> {
-        let now = now_unix_ms() as i64;
+        let now = now_unix_ms();
+        let db_now = sql_integer(now)?;
         let mut removed = 0usize;
 
         // 1. Collect workspaces tracked in SQLite.
@@ -677,7 +712,7 @@ impl LayerStore {
                 retained_dirs.insert(ws_id);
                 continue;
             }
-            if state == "pending_gc" && retain_until.is_some_and(|until| until > now) {
+            if state == "pending_gc" && retain_until.is_some_and(|until| until > db_now) {
                 retained_dirs.insert(ws_id);
                 continue;
             }
@@ -689,7 +724,7 @@ impl LayerStore {
                 self.conn.execute(
                     "UPDATE workspaces SET state='gc_collected', finished_at_ms=COALESCE(finished_at_ms, ?2)
                      WHERE workspace_id=?1",
-                    params![&ws_id, now],
+                    params![&ws_id, db_now],
                 )?;
             }
         }
@@ -729,9 +764,9 @@ impl LayerStore {
                         parent_id: r.get(1)?,
                         workspace_key: r.get(2)?,
                         message: r.get(3)?,
-                        created_at_ms: r.get::<_, i64>(4)? as u64,
-                        file_count: r.get::<_, i64>(5)? as usize,
-                        total_bytes: r.get::<_, i64>(6)? as u64,
+                        created_at_ms: read_count::<u64>(r, 4)?,
+                        file_count: read_count::<usize>(r, 5)?,
+                        total_bytes: read_count::<u64>(r, 6)?,
                     })
                 },
             )
@@ -749,8 +784,8 @@ impl LayerStore {
             Ok(LayerEntry {
                 rel_path: r.get(0)?,
                 kind: LayerEntryKind::from_str(&r.get::<_, String>(1)?),
-                mode: r.get::<_, i64>(2)? as u32,
-                size: r.get::<_, i64>(3)? as u64,
+                mode: read_count::<u32>(r, 2)?,
+                size: read_count::<u64>(r, 3)?,
                 mtime_ns: r.get(4)?,
                 digest: r.get(5)?,
             })
@@ -795,9 +830,9 @@ impl LayerStore {
                         parent_id: r.get(1)?,
                         workspace_key: r.get(2)?,
                         message: r.get(3)?,
-                        created_at_ms: r.get::<_, i64>(4)? as u64,
-                        file_count: r.get::<_, i64>(5)? as usize,
-                        total_bytes: r.get::<_, i64>(6)? as u64,
+                        created_at_ms: read_count::<u64>(r, 4)?,
+                        file_count: read_count::<usize>(r, 5)?,
+                        total_bytes: read_count::<u64>(r, 6)?,
                     })
                 },
             )
@@ -817,14 +852,14 @@ impl LayerStore {
     }
 
     fn set_branch_head(&self, branch_name: &str, commit_id: &str) -> Result<(), HostError> {
-        let now = now_unix_ms() as i64;
+        let now = now_unix_ms();
         self.conn.execute(
             "INSERT INTO branches(name, head_commit_id, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET
                head_commit_id=excluded.head_commit_id,
                updated_at_ms=excluded.updated_at_ms",
-            params![branch_name, commit_id, now],
+            params![branch_name, commit_id, sql_integer(now)?],
         )?;
         Ok(())
     }
@@ -979,9 +1014,9 @@ impl LayerStore {
                 parent_id,
                 workspace_key,
                 message,
-                now as i64,
-                file_count as i64,
-                total_bytes as i64,
+                sql_integer(now)?,
+                sql_integer(file_count)?,
+                sql_integer(total_bytes)?,
             ],
         )?;
         {
@@ -995,7 +1030,7 @@ impl LayerStore {
                     &entry.rel_path,
                     entry.kind.as_str(),
                     i64::from(entry.mode),
-                    entry.size as i64,
+                    sql_integer(entry.size)?,
                     entry.mtime_ns,
                     &entry.digest,
                 ])?;
@@ -1023,8 +1058,8 @@ impl LayerStore {
         source_for_git: Option<&Path>,
     ) -> Result<WorkspaceOverlay, HostError> {
         let overlay_root = self.cow_root.join(workspace_id);
-        if overlay_root.exists() {
-            let _ = remove_dir_all_force(&overlay_root);
+        if overlay_root.exists() && remove_dir_all_force(&overlay_root).is_err() {
+            eprintln!("orditela: remove_dir_all_force failed");
         }
         let work_dir = overlay_root.join("workspace");
         let tmp_dir = overlay_root.join("tmp");
@@ -1041,8 +1076,10 @@ impl LayerStore {
         // copy bloat and zero mutation risk to the live repository.
         if let Some(src_root) = source_for_git {
             let src_git = src_root.join(".git");
-            if src_git.is_dir() {
-                let _ = mirror_lightweight_git_dir(&src_git, &work_dir.join(".git"));
+            if src_git.is_dir()
+                && mirror_lightweight_git_dir(&src_git, &work_dir.join(".git")).is_err()
+            {
+                eprintln!("orditela: mirror_lightweight_git_dir failed");
             }
         }
 
@@ -1051,7 +1088,7 @@ impl LayerStore {
         let canon_tmp = canonicalize_clean(&tmp_dir)?;
         let build_cache_dir = self.shared_build_cache_dir_for_key(workspace_key)?;
 
-        let now = now_unix_ms() as i64;
+        let now = now_unix_ms();
         self.conn.execute(
             "INSERT INTO workspaces(workspace_id, workspace_key, base_commit_id, branch_name, overlay_root, work_dir, state, created_at_ms, finished_at_ms, retain_until_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, NULL, NULL)
@@ -1072,7 +1109,7 @@ impl LayerStore {
                 branch,
                 canon_overlay.to_string_lossy().as_ref(),
                 canon_work.to_string_lossy().as_ref(),
-                now,
+                sql_integer(now)?,
             ],
         )?;
 
@@ -1150,7 +1187,7 @@ impl LayerStore {
                 #[cfg(unix)]
                 {
                     let mode = if entry.mode == 0 { 0o644 } else { entry.mode };
-                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
                 }
             }
         }
@@ -1190,8 +1227,10 @@ fn mirror_lightweight_git_dir(src_git: &Path, dst_git: &Path) -> io::Result<()> 
         let src_file = src_git.join(name);
         if src_file.is_file() {
             let dst_file = dst_git.join(name);
-            if orditela_sandbox::clone_file(&src_file, &dst_file).is_err() {
-                let _ = stream_copy_file(&src_file, &dst_file);
+            if orditela_sandbox::clone_file(&src_file, &dst_file).is_err()
+                && stream_copy_file(&src_file, &dst_file).is_err()
+            {
+                eprintln!("orditela: stream_copy_file failed");
             }
         }
     }
@@ -1264,7 +1303,7 @@ fn remove_file_force(path: &Path) -> io::Result<()> {
         {
             let mut perms = meta.permissions();
             perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+            fs::set_permissions(path, perms)?;
         }
     }
     fs::remove_file(path)
@@ -1287,7 +1326,7 @@ fn remove_dir_all_force(path: &Path) -> io::Result<()> {
                 if meta.permissions().readonly() {
                     let mut perms = meta.permissions();
                     perms.set_readonly(false);
-                    let _ = fs::set_permissions(&p, perms);
+                    fs::set_permissions(&p, perms)?;
                 }
                 if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
                     clear_readonly_tree(&p);
@@ -1299,7 +1338,7 @@ fn remove_dir_all_force(path: &Path) -> io::Result<()> {
         {
             let mut perms = meta.permissions();
             perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+            fs::set_permissions(path, perms)?;
         }
         clear_readonly_tree(path);
     }
@@ -1334,4 +1373,27 @@ fn manifests_equal(a: &BTreeMap<String, LayerEntry>, b: &BTreeMap<String, LayerE
             && va.size == vb.size
             && va.digest == vb.digest
     })
+}
+
+#[cfg(test)]
+mod integer_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_layer_counts_are_not_unsigned_values() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(
+            db.query_row("SELECT -1", [], |row| read_count::<u64>(row, 0))
+                .is_err()
+        );
+        assert!(
+            db.query_row("SELECT -1", [], |row| read_count::<usize>(row, 0))
+                .is_err()
+        );
+        assert!(
+            db.query_row("SELECT 4294967296", [], |row| read_count::<u32>(row, 0))
+                .is_err()
+        );
+        assert!(sql_integer(u64::MAX).is_err());
+    }
 }
