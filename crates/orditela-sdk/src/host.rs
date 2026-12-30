@@ -64,6 +64,7 @@ pub enum HostError {
     CapabilityRevoked,
     CapabilityWidening,
     PermissionDenied(&'static str),
+    DefenseRejected { code: String, detail: String },
     InvalidInput(String),
     NotFound(String),
     Conflict(String),
@@ -81,6 +82,9 @@ impl fmt::Display for HostError {
                 f.write_str("derived capability cannot widen parent rights")
             }
             Self::PermissionDenied(why) => write!(f, "permission denied: {why}"),
+            Self::DefenseRejected { code, detail } => {
+                write!(f, "defense rejected execution ({code}): {detail}")
+            }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
@@ -1204,8 +1208,20 @@ impl LocalKernel {
         &self.home
     }
 
+    /// Install or refresh Line 4 protected `0555` `PATH` defense shims under
+    /// `<home>/defense-shims` delegating to `<defense_exe> <subcommand>`.
+    pub fn install_path_defense_shims(
+        &self,
+        defense_exe: &Path,
+        subcommand: &str,
+    ) -> Result<PathBuf, HostError> {
+        let shim_dir = self.home.join("defense-shims");
+        orditela_defense::install_protected_path_shims(&shim_dir, defense_exe, subcommand)
+            .map_err(|e| HostError::InvalidInput(e.to_string()))
+    }
+
     /// Increment and return the persistent monotonic daemon generation.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(feature = "terminal-ipc", not(windows)))]
     pub(crate) fn bump_generation(&mut self) -> Result<u64, HostError> {
         let current: u64 = self
             .conn
@@ -2170,7 +2186,41 @@ impl LocalKernel {
         let snap = self.admit_task_unchecked(spec.clone())?;
         let task_id = snap.task_id.clone();
 
-        let spawned = spawn_supervised_process(&self.home, &task_id, &spec, None)?;
+        let spawned = match spawn_supervised_process(&self.home, &task_id, &spec, None) {
+            Ok(proc) => proc,
+            Err(err) => {
+                if self
+                    .update_task_runtime(&task_id, TaskState::Failed, None, None, None)
+                    .is_err()
+                {
+                    eprintln!("orditela: update_task_runtime failed on spawn rejection");
+                }
+                if self
+                    .append_event(
+                        &task_id,
+                        SupervisionEventKind::Stderr {
+                            bytes: err.to_string().into_bytes(),
+                        },
+                    )
+                    .is_err()
+                {
+                    eprintln!("orditela: append stderr event failed on spawn rejection");
+                }
+                if self
+                    .append_event(
+                        &task_id,
+                        SupervisionEventKind::Exited {
+                            code: None,
+                            state: TaskState::Failed,
+                        },
+                    )
+                    .is_err()
+                {
+                    eprintln!("orditela: append exited event failed on spawn rejection");
+                }
+                return Err(err);
+            }
+        };
         let pid = spawned.pid();
         let has_cow = spawned.cow_workspace().is_some();
         self.update_task_runtime(
@@ -2294,7 +2344,7 @@ impl SpawnedProcess {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(feature = "terminal-ipc", not(windows)))]
     pub(crate) fn try_wait_exit_code(&mut self) -> io::Result<Option<Option<i32>>> {
         match self {
             Self::Direct { child, .. } => Ok(child.try_wait()?.map(|s| s.code())),
@@ -2302,7 +2352,7 @@ impl SpawnedProcess {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(feature = "terminal-ipc", not(windows)))]
     pub(crate) fn kill_tree(&mut self) {
         match self {
             Self::Direct { child, .. } => {
@@ -2436,6 +2486,40 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
     caller_env: Option<&[(String, String)]>,
     extra_writable_roots: &[PathBuf],
 ) -> Result<SpawnedProcess, HostError> {
+    // Mandatory binary-immutable runtime execution defense gate:
+    // High-risk rules ALWAYS run unconditionally and cannot be disabled by
+    // features, metadata, `enabled: false`, or `allowed_overrides`.
+    let require_trash = spec
+        .metadata
+        .get("orditela.defense.require_trash")
+        .is_some_and(|v| v == "true");
+    let spawn_policy = orditela_defense::CommandDefensePolicy {
+        enabled: require_trash,
+        require_trash_for_deletes: require_trash,
+        ..orditela_defense::CommandDefensePolicy::default()
+    };
+    let defense_verdict =
+        orditela_defense::evaluate_process_spawn(&spawn_policy, &spec.program, &spec.args);
+    if defense_verdict.is_blocked() {
+        return Err(HostError::DefenseRejected {
+            code: defense_verdict
+                .quarantine_error_code()
+                .unwrap_or_else(|| "defense_rejected".to_owned()),
+            detail: defense_verdict
+                .summary_message()
+                .unwrap_or_else(|| "blocked by Orditela runtime defense".to_owned()),
+        });
+    }
+
+    let active_shim_dir: Option<PathBuf> = spec
+        .metadata
+        .get("orditela.defense.shim_dir")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let candidate = home.join("defense-shims");
+            candidate.is_dir().then_some(candidate)
+        });
+
     let mut all_extra_roots: Vec<PathBuf> = extra_writable_roots.to_vec();
     let mut cow_build_cache: Option<PathBuf> = None;
     let (cow_workspace, confined_target): (Option<PathBuf>, Option<(PathBuf, bool, bool)>) =
@@ -2476,7 +2560,13 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
         command.current_dir(cow);
     }
 
-    let (scrub_env, domain_env) = match &spec.env_policy {
+    let caller_path_override = caller_env.and_then(|vars| {
+        vars.iter()
+            .rfind(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+    });
+
+    let (scrub_env, mut domain_env) = match &spec.env_policy {
         EnvPolicy::Inherit => {
             // Preserve the caller's full real user environment (including any
             // variables forwarded across IPC from the submitting client).
@@ -2518,6 +2608,29 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
             (true, vars.clone())
         }
     };
+
+    if let Some(shim_dir) = &active_shim_dir {
+        let base_path_os = domain_env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| caller_path_override.map(std::ffi::OsString::from))
+            .or_else(|| std::env::var_os("PATH"));
+        let shimmed_path =
+            orditela_defense::prepend_shim_dir_to_path(shim_dir, base_path_os.as_deref())
+                .to_string_lossy()
+                .into_owned();
+        let shim_dir_str = shim_dir.to_string_lossy().into_owned();
+        command.env("PATH", &shimmed_path);
+        command.env(
+            orditela_defense::ORDITELA_DEFENSE_SHIM_DIR_ENV,
+            &shim_dir_str,
+        );
+        domain_env.insert("PATH".to_owned(), shimmed_path);
+        domain_env.insert(
+            orditela_defense::ORDITELA_DEFENSE_SHIM_DIR_ENV.to_owned(),
+            shim_dir_str,
+        );
+    }
 
     let resources = spec
         .memory_limits

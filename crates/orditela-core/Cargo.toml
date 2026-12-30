@@ -1,10 +1,11 @@
 [package]
 name = "orditela-core"
+description = "Zero-dependency effect kernel, authority receipts, and recovery invariants for Orditela."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [lints]
 workspace = true

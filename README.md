@@ -151,6 +151,31 @@ overwrite a newer revision. `demo NEW-DIR` keeps the demo databases for later
 can prove no call was dispatched. `recover` reports unresolved receipt lookup
 as `in_doubt` and exits unsuccessfully without resubmitting.
 
+## Compile-time SDK profiles and binary-immutable defense
+
+`orditela-sdk` exposes explicit Cargo feature profiles so lightweight hosts and
+full terminal runtimes compile only what they use, while keeping binary-immutable
+runtime defense compiled unconditionally into every profile:
+
+- **`core-runner`** (`default-features = false, features = ["core-runner"]`):
+  slim execution profile combining `Virtual-Agent` candidate resolution,
+  `LayerFS` copy-on-write workspaces with shared warm build caches and automatic
+  GC, full real user environment inheritance (`EnvPolicy::Inherit`), `A4AA` /
+  `Agents-with-Profiles` / `AHE` stage guards, and `orditela-defense` without
+  pulling `AgentOps` or persistent IPC daemons.
+- **`terminal-full`** (default, `["core-runner", "agentops", "terminal-ipc"]`):
+  adds pure `Apache-2.0` `AgentOpsLayout` (`aor`, `aor-defense`, `aor-runtime`,
+  `aor-store`, `acativa`, `telostate`, `nomosica`) with durable SQLite evidence
+  and `record_defense_decision(...)` bridging `orditela-defense` verdicts into
+  `aor-defense`, plus full persistent UDS IPC shim and coordination surfaces.
+- **`orditela-defense`** (re-exported unconditionally as `orditela_sdk::defense`):
+  delegates pure shell-clause parsing, binary-immutable high-risk command rules,
+  multi-harness hook inspection, and anti-self-tamper path matching to the
+  zero-I/O leaf crate `aor-defense-core`, layering host symlink-ancestor path
+  canonicalization and Line 4 read-only (`0555`) `PATH` binary shims
+  (`install_protected_path_shims`, `execute_defense_shim`, and the
+  `orditela-defense` CLI).
+
 ## Hosts and SDKs
 
 `cargo build --locked --workspace` builds the CLI, `orditela-bridge` and

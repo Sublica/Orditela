@@ -1,5 +1,8 @@
 #![cfg(test)]
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1060,5 +1060,8 @@ pub use runner::{
     discover_changed_paths,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub(crate) use runner::{KernelSink, run_evolution_pipeline};

@@ -1,14 +1,15 @@
 [package]
 name = "orditela-shell"
+description = "Session shell, W3C trace, memory governor, and ADP inspection server for Orditela."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [dependencies]
-orditela-core = { path = "../orditela-core" }
-orditela-sandbox = { path = "../orditela-sandbox" }
+orditela-core = { version = "0.1.0", path = "../orditela-core" }
+orditela-sandbox = { version = "0.1.0", path = "../orditela-sandbox" }
 
 [dev-dependencies]
 tempfile = "3.27"

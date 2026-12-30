@@ -1,16 +1,17 @@
 [package]
 name = "orditela-shim"
+description = "Persistent Unix-domain-socket supervisor and reattachable execution shim for Orditela."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [dependencies]
-orditela-core = { path = "../orditela-core" }
-orditela-sandbox = { path = "../orditela-sandbox" }
-orditela-sdk = { path = "../orditela-sdk" }
-orditela-shell = { path = "../orditela-shell" }
+orditela-core = { version = "0.1.0", path = "../orditela-core" }
+orditela-sandbox = { version = "0.1.0", path = "../orditela-sandbox" }
+orditela-sdk = { version = "0.1.0", path = "../orditela-sdk" }
+orditela-shell = { version = "0.1.0", path = "../orditela-shell" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["event", "pipe"] }

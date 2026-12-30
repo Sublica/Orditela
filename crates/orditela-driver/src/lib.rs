@@ -192,6 +192,19 @@ impl<W: Wire> ProcessDriver<W> {
     /// return a session that may dispatch. Every refusal happens before
     /// any side effect.
     pub fn spawn(mut command: Command) -> Result<Self, Negotiate> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let high_risk_only = orditela_defense::CommandDefensePolicy {
+            enabled: false,
+            ..orditela_defense::CommandDefensePolicy::default()
+        };
+        if orditela_defense::evaluate_process_spawn(&high_risk_only, &program, &args).is_high_risk()
+        {
+            return Err(Negotiate::Refused);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

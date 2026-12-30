@@ -1,0 +1,28 @@
+[package]
+name = "orditela-defense"
+description = "Host-side binary-immutable defense bridge, hook CLI, and protected 0555 PATH shim executor built on aor-defense-core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "orditela_defense"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orditela-defense"
+path = "src/bin/orditela-defense.rs"
+
+[dependencies]
+aor-defense-core = "0.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

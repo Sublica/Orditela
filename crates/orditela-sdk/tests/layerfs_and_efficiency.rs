@@ -2,17 +2,26 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(feature = "terminal-ipc")]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(feature = "terminal-ipc")]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "terminal-ipc")]
+use std::time::Instant;
 
 use orditela_sdk::evolution::{EvolutionIsolation, EvolutionRequest, GateCommandSpec, GateKind};
-use orditela_sdk::host::{LocalKernel, SupervisionEventKind, TaskSpec, TaskState, rights};
+use orditela_sdk::host::{LocalKernel, rights};
+#[cfg(feature = "terminal-ipc")]
+use orditela_sdk::host::{SupervisionEventKind, TaskSpec, TaskState};
+#[cfg(feature = "terminal-ipc")]
 use orditela_sdk::ipc::{LocalShimClient, LocalShimServer};
 use orditela_sdk::layerfs::{GcPolicy, LayerStore};
 
+#[cfg(feature = "terminal-ipc")]
 fn find_shim_binary() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let mut cursor = exe.parent();
@@ -28,6 +37,7 @@ fn find_shim_binary() -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "terminal-ipc")]
 #[test]
 fn unlinking_home_causes_shim_to_self_exit_within_two_seconds() {
     // 1. In-process `LocalShimServer` self-exits when its home dir is unlinked
@@ -414,6 +424,7 @@ fn darwin_host_memory_and_idle_governor_spawn_zero_subprocesses() {
     );
 }
 
+#[cfg(feature = "terminal-ipc")]
 #[test]
 fn one_megabyte_stdout_stream_uses_batched_compact_log_under_thirty_writes() {
     let home = tempfile::tempdir().unwrap();
