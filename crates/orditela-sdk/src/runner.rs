@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use a4aa::hooks::runtime::Decision as AheDecision;
 use a4aa_dialects as _;
 use ahe::HookEvent;
+use ahe::defense::{DefenseHookConfig, WORKSPACE_DEFENSE_TARGETS, mount_defense_hooks};
 use ahe::eval::{State as AheState, run_program as run_ahe_program};
 use ahe::model::{Expr as AheExpr, Handler as AheHandler, Program as AheProgram, Step as AheStep};
 use orditela_defense::{
@@ -620,6 +621,57 @@ impl CoreRunner {
             cooldowns: Arc::new(Mutex::new(awp::CooldownBook::new())),
             shim_dir: None,
         })
+    }
+
+    /// Open a runner with native Line 3 hooks installed before admission.
+    /// Only the explicit workspace is modified. A failed mount aborts startup.
+    pub fn open_with_defense_hooks(
+        orditela_home: impl AsRef<Path>,
+        va_home: impl Into<PathBuf>,
+        workspace_root: &Path,
+        defense_binary: &Path,
+    ) -> Result<Self, RunnerError> {
+        let runner = Self::open(orditela_home, va_home)?;
+        runner.mount_workspace_defense_hooks(workspace_root, defense_binary)?;
+        Ok(runner)
+    }
+
+    /// Install the native PreToolUse bundle in a workspace or LayerFS work_dir.
+    /// The host supplies its trusted standalone orditela-defense executable.
+    pub fn mount_workspace_defense_hooks(
+        &self,
+        workspace_root: &Path,
+        defense_binary: &Path,
+    ) -> Result<ahe::install::InstallReport, RunnerError> {
+        let root = workspace_root.canonicalize()?;
+        let binary = defense_binary.canonicalize()?;
+        let metadata = binary.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err(
+                    DefenseError::InvalidInput("defense binary is not executable".into()).into(),
+                );
+            }
+        }
+        let invalid =
+            || DefenseError::InvalidInput("invalid workspace or defense binary path".into());
+        let workspace = root.to_str().ok_or_else(invalid)?;
+        if !root.is_dir()
+            || !metadata.is_file()
+            || workspace.contains("{harness}")
+            || binary.to_str().is_none_or(|s| s.contains("{harness}"))
+        {
+            return Err(invalid().into());
+        }
+        let config = DefenseHookConfig::for_binary(
+            "orditela-defense",
+            binary,
+            &["hook-check", "--workspace-root", workspace],
+        )
+        .with_targets(WORKSPACE_DEFENSE_TARGETS.iter().copied());
+        Ok(mount_defense_hooks(&root, &config).map_err(std::io::Error::other)?)
     }
 
     pub fn orditela_home(&self) -> &Path {

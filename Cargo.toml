@@ -36,7 +36,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/Sublica/Orditela"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -52,3 +52,11 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
+# Temporary local overrides until the patched crates are published.
+[patch.crates-io]
+aor = { path = "../Silverboom/AgentOps-Runtime" }
+aor-defense-core = { path = "../Silverboom/AgentOps-Runtime/crates/aor-defense-core" }
+aor-defense = { path = "../Silverboom/AgentOps-Runtime/crates/aor-defense" }
+aor-runtime = { path = "../Silverboom/AgentOps-Runtime/crates/aor-runtime" }
+aor-store = { path = "../Silverboom/AgentOps-Runtime/crates/aor-store" }
+ahe = { path = "../Silverboom/Hook-Engine/crates/ahe" }

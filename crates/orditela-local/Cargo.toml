@@ -9,8 +9,8 @@ repository.workspace = true
 default-run = "orditela"
 
 [dependencies]
-orditela-core = { version = "0.1.0", path = "../orditela-core" }
-orditela-sdk = { version = "0.1.0", path = "../orditela-sdk" }
+orditela-core = { version = "0.1.1", path = "../orditela-core" }
+orditela-sdk = { version = "0.1.1", path = "../orditela-sdk" }
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 tempfile = "3.27"
 

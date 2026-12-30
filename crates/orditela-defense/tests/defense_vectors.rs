@@ -452,3 +452,32 @@ fn line4_protected_0555_path_shims_block_rm_rf_root_and_delegate_safe_rm() {
     cleanup_protected_path_shims(&canon_shim).unwrap();
     assert!(!canon_shim.exists());
 }
+
+#[test]
+fn exact_spawn_distinguishes_printing_from_mutation() {
+    let policy = CommandDefensePolicy::default();
+    for (body, tamper) in [
+        ("print('~/.codex/config.toml')", false),
+        ("open('~/.codex/config.toml', 'w')", true),
+    ] {
+        let verdict = evaluate_process_spawn(&policy, "python3", &["-c".into(), body.into()]);
+        assert_eq!(
+            verdict.high_risk.contains(&HighRiskViolation::SelfTamper),
+            tamper,
+            "{verdict:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exact_spawn_resolves_symlink_ancestors_in_inline_file_operations() {
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join(".claude");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir(&protected).unwrap();
+    std::os::unix::fs::symlink(protected, &alias).unwrap();
+    let script = format!("open('{}/CLAUDE.md', 'w')", alias.display());
+    let verdict = evaluate_process_spawn(&Default::default(), "python3", &["-c".into(), script]);
+    assert!(verdict.high_risk.contains(&HighRiskViolation::SelfTamper));
+}

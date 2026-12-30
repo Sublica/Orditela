@@ -118,7 +118,7 @@ fn host_self_tamper_policy(workspace_root: Option<&Path>) -> SelfTamperPolicy {
 }
 
 /// Layer 2/4 Process Spawn Gate: evaluate an exact `(program, args)` argv vector
-/// before spawning a child process, pairing [`aor_defense_core::evaluate_process_spawn`]
+/// before spawning a child process, pairing [`aor_defense_core::evaluate_process_spawn_with_scope`]
 /// with host symlink-aware anti-self-tamper inspection on protected shim/hook paths.
 #[must_use]
 pub fn evaluate_process_spawn(
@@ -126,21 +126,12 @@ pub fn evaluate_process_spawn(
     program: &str,
     args: &[String],
 ) -> DefenseVerdict {
-    let mut verdict = aor_defense_core::evaluate_process_spawn(policy, program, args);
-    let scope = host_self_tamper_policy(None);
-    let joined = std::iter::once(program)
-        .chain(args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if (!scope.check_command(&joined).is_empty()
-        || args.iter().any(|arg| scope.check_path(arg).is_some()))
-        && !verdict.high_risk.contains(&HighRiskViolation::SelfTamper)
-    {
-        verdict.high_risk.push(HighRiskViolation::SelfTamper);
-        verdict.high_risk.sort();
-        verdict.high_risk.dedup();
-    }
-    verdict
+    aor_defense_core::evaluate_process_spawn_with_scope(
+        policy,
+        program,
+        args,
+        &host_self_tamper_policy(None),
+    )
 }
 
 /// Layer 3 `PreToolUse` Hook Gate: inspect a normalized or harness-native hook JSON

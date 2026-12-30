@@ -411,3 +411,65 @@ fn find_orditela_defense_binary() -> std::io::Result<PathBuf> {
         "orditela-defense binary missing after cargo build",
     ))
 }
+
+#[cfg(all(unix, feature = "core-runner"))]
+#[test]
+fn startup_mounts_native_codex_hook_and_executes_the_defense_binary() {
+    use orditela_sdk::runner::CoreRunner;
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("runner");
+    let va = temp.path().join("va");
+    let ws = temp.path().join("work tree");
+    std::fs::create_dir(&ws).unwrap();
+    let binary = find_orditela_defense_binary().unwrap();
+    assert!(CoreRunner::open_with_defense_hooks(&home, &va, &ws, &ws.join("missing")).is_err());
+    let runner = CoreRunner::open_with_defense_hooks(&home, &va, &ws, &binary).unwrap();
+    assert!(
+        runner
+            .mount_workspace_defense_hooks(&ws, &binary)
+            .unwrap()
+            .reinstalled
+    );
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(ws.join(".codex/hooks.json")).unwrap()).unwrap();
+    let command = config
+        .pointer("/hooks/PreToolUse/0/hooks/0/command")
+        .and_then(Value::as_str)
+        .unwrap();
+    for (input, blocked) in [
+        ("echo ok", false),
+        ("sh +e -c 'rm -rf /'", true),
+        ("export PATH=/bin", true),
+    ] {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", command])
+            .current_dir(&ws)
+            .env("ORDITELA_DEFENSE_SHIM_DIR", ws.join("guard"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({"tool_name":"Bash","tool_input":{"command":input}});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            response
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            blocked.then_some("deny")
+        );
+    }
+    ahe::defense::unmount_defense_hooks(&ws, "orditela-defense").unwrap();
+    assert!(!ws.join(".codex/hooks.json").exists());
+}
