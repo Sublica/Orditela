@@ -7,8 +7,7 @@
 //!    any modification touching microkernel security/isolation authorities or
 //!    containing path-traversal / non-relative path shapes.
 //! 2. **Deterministic Gate Evidence**: requires every configured deterministic
-//!    gate (build/test, attribution hygiene, privacy/static checks) to run in an
-//!    isolated workspace and exit `0`, recording exit codes and stdout/stderr
+//!    gate (build/test, attribution hygiene, privacy/static checks) to exit `0`, recording exit codes and stdout/stderr
 //!    SHA-256 digests alongside the candidate tree/commit SHA-256.
 //! 3. **Branch-Tier Promotion Policy**:
 //!    - Development branches (`nightly`, `feat/*`, or configured dev refs) emit
@@ -624,6 +623,16 @@ fn default_true() -> bool {
     true
 }
 
+impl EvolutionPolicy {
+    /// Evaluate path and branch rules without requiring process evidence.
+    pub fn rule_only() -> Self {
+        Self {
+            require_non_empty_gates: false,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for EvolutionPolicy {
     fn default() -> Self {
         Self {
@@ -908,8 +917,8 @@ pub struct EvolutionDecisionInput {
 
 /// Pure deterministic Three-Tier Self-Evolution evaluator.
 ///
-/// Hosts execute gate commands inside an isolated workspace (`CowSnapshot` or
-/// `ConfinedRoot`), pass the collected [`GateCheckRecord`]s here, and provide
+/// Hosts supply gate records or choose rule-only evaluation. No process or
+/// repository access is required. Provide
 /// a closure `verify_approval` (backed by [`ApprovalAuthority`] and any host
 /// capability/revocation store) to authenticate human approvals for protected
 /// branches.

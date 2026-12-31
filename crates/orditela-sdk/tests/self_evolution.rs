@@ -197,7 +197,7 @@ fn failing_deterministic_gate_rejects_nightly_without_mutating_live_repo() {
                 "build-check",
                 GateKind::Build,
                 "/bin/sh",
-                ["-c", "echo build-ok && echo temp > cow_only_scratch.txt"],
+                ["-c", "echo build-ok && echo temp > slot_only_scratch.txt"],
             ),
             GateCommandSpec::new(
                 "privacy-static",
@@ -227,10 +227,10 @@ fn failing_deterministic_gate_rejects_nightly_without_mutating_live_repo() {
         EvolutionVerdict::GatesFailed { ref failed_gates } if failed_gates == &["privacy-static"]
     ));
 
-    // CowSnapshot isolated scratch writes and live repo remains on main with no commit.
+    // OverlaySlot isolated scratch writes and live repo remains on main with no commit.
     assert!(
-        !repo.join("cow_only_scratch.txt").exists(),
-        "live workspace must not be mutated by isolated CowSnapshot gates"
+        !repo.join("slot_only_scratch.txt").exists(),
+        "live workspace must not be mutated by isolated OverlaySlot gates"
     );
     assert_eq!(
         run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -240,10 +240,10 @@ fn failing_deterministic_gate_rejects_nightly_without_mutating_live_repo() {
 }
 
 #[test]
-fn passing_gates_auto_promote_nightly_in_cow_snapshot_with_real_env_and_shim_drain() {
+fn passing_gates_auto_promote_nightly_in_overlay_slot_with_real_env_and_shim_drain() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let forbidden = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     let repo = init_temp_git_repo(tmp.path());
 
     fs::write(repo.join("src/feature.txt"), "v2-nightly-promoted\n").unwrap();
@@ -252,13 +252,13 @@ fn passing_gates_auto_promote_nightly_in_cow_snapshot_with_real_env_and_shim_dra
     let mut server = LocalShimServer::start(home.path(), Duration::from_secs(60)).unwrap();
     let client = LocalShimClient::connect(server.home()).unwrap();
 
-    let forbidden_file = forbidden.path().join("escaped.txt");
-    let env_and_confinement_script = format!(
+    let external_file = outside.path().join("escaped.txt");
+    let native_script = format!(
         "test -n \"$PATH\" && test -n \"$HOME\" && \
          grep -q 'v2-nightly-promoted' src/feature.txt && \
-         echo gate-scratch > cow_scratch.tmp && \
-         if (echo escape > \"{}\") 2>/dev/null; then exit 9; else echo CONFINED_AND_ENV_OK; fi",
-        forbidden_file.display()
+         echo gate-scratch > slot_scratch.tmp && \
+         test -d \"$CARGO_TARGET_DIR\" && test -d \"$TMPDIR\" && echo native > \"{}\"",
+        external_file.display()
     );
 
     let mut req = EvolutionRequest::new(
@@ -269,7 +269,7 @@ fn passing_gates_auto_promote_nightly_in_cow_snapshot_with_real_env_and_shim_dra
                 "build-and-test",
                 GateKind::Test,
                 "/bin/sh",
-                ["-c", &env_and_confinement_script],
+                ["-c", &native_script],
             ),
             GateCommandSpec::new(
                 "attribution-hygiene",
@@ -286,10 +286,7 @@ fn passing_gates_auto_promote_nightly_in_cow_snapshot_with_real_env_and_shim_dra
         ],
     );
     req.env_policy = EnvPolicy::Inherit;
-    req.isolation = EvolutionIsolation::CowSnapshot {
-        allow_network: false,
-        allow_children: true,
-    };
+    assert_eq!(req.isolation, EvolutionIsolation::OverlaySlot);
 
     let mut promote = EvolutionPromoteRequest::new(req);
     promote.commit_message = Some("Nightly autonomous evolution test".to_owned());
@@ -324,13 +321,10 @@ fn passing_gates_auto_promote_nightly_in_cow_snapshot_with_real_env_and_shim_dra
         "protected main ref must stay untouched during nightly auto-promotion"
     );
     assert!(
-        !repo.join("cow_scratch.tmp").exists(),
-        "CowSnapshot scratch file must never leak into live workspace"
+        !repo.join("slot_scratch.tmp").exists(),
+        "OverlaySlot scratch file must never leak into live workspace"
     );
-    assert!(
-        !forbidden_file.exists(),
-        "OS write boundary must block writes outside CowSnapshot"
-    );
+    assert_eq!(fs::read_to_string(&external_file).unwrap().trim(), "native");
 
     // Inspect durable WAL supervision events recorded for this evolution run.
     let kernel = LocalKernel::open(home.path()).unwrap();
@@ -342,7 +336,7 @@ fn passing_gates_auto_promote_nightly_in_cow_snapshot_with_real_env_and_shim_dra
         SupervisionEventKind::EvolutionWorkspacePrepared {
             ref boundary_mode,
             ..
-        } if boundary_mode == "cow_snapshot"
+        } if boundary_mode == "overlay_slot"
     )));
     assert_eq!(
         events

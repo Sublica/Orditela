@@ -111,7 +111,7 @@ it cannot prevent an unrelated process from modifying the workspace.
 
 ## Reviewed document example
 
-With Rust 1.89 or later, from the repository root:
+With Rust 1.95 or later, from the repository root:
 
 ```sh
 cargo run --locked -p orditela-local --bin orditela -- demo
@@ -151,6 +151,42 @@ overwrite a newer revision. `demo NEW-DIR` keeps the demo databases for later
 can prove no call was dispatched. `recover` reports unresolved receipt lookup
 as `in_doubt` and exits unsuccessfully without resubmitting.
 
+## Native execution and LayerFS in 0.2.0
+
+`CoreRunner` and `LocalKernel` launch local commands directly, inheriting the
+user's environment by default. The command defense runs before spawn. Optional
+PATH shims live under `$ORDITELA_HOME/defense-shims`. Keep that home outside
+the repository. The SDK installs no workspace hooks.
+
+Use `WriteBoundary::OverlaySlot` to run trusted commands in a reusable copy.
+Evolution gates use a slot by default. Use `InPlace` only for non-mutating
+checks and `EvolutionPolicy::rule_only()` for decisions without gate evidence.
+Native commands retain the user's permissions, including access through links
+and absolute paths. For untrusted remote workers explicitly select
+`ConfinedRoot`. OS-enforced memory limits also require this mode.
+
+Each canonical workspace gets two independently locked slots by default.
+Their paths stay stable under `slots/<workspace_key>/slot-<index>/workspace`.
+Each has a private Cargo target and temporary directory. Reacquisition syncs
+the source delta and restores file modification times. Host dependency links
+require explicit opt-in and a write set excluding the dependencies and their
+manifests. Only use these links with tools that treat dependencies as read-only.
+
+LayerFS stores directory Merkle trees in `layers/index.sqlite` and streams
+BLAKE3 blobs to `layers/cas` or a shared pool via `open_with_cas_root`.
+Opening an older index resets its LayerFS tables without deleting blob files.
+Promotion merges base, live and candidate trees. Independent edits to the
+same UTF-8 file need two unchanged lines between hunks. A supplied verifier
+runs on that merge in the slot. Conflicts and failed checks return a receipt
+stored in the CAS, leaving live files unchanged. Successful promotions record
+an operation ID for three-way undo that preserves unrelated later edits.
+
+The build cache sweep skips locked targets. Its default budget is 6 GiB.
+CAS collection uses a seven-day window and a 2 GiB budget by default.
+Pin history needed for undo with CAS leases or branch heads. Coordinate
+leases with other pool users before sweeping shared storage. Pre-existing
+external blobs are excluded from collection by this index.
+
 ## Compile-time SDK profiles and binary-immutable defense
 
 `orditela-sdk` exposes explicit Cargo feature profiles so lightweight hosts and
@@ -159,8 +195,8 @@ runtime defense compiled unconditionally into every profile:
 
 - **`core-runner`** (`default-features = false, features = ["core-runner"]`):
   slim execution profile combining `Virtual-Agent` candidate resolution,
-  `LayerFS` copy-on-write workspaces with shared warm build caches and automatic
-  GC, full real user environment inheritance (`EnvPolicy::Inherit`), `A4AA` /
+  `LayerFS` reusable slots with per-slot build caches and explicit pruning,
+  full real user environment inheritance (`EnvPolicy::Inherit`), `A4AA` /
   `Agents-with-Profiles` / `AHE` stage guards, and `orditela-defense` without
   pulling `AgentOps` or persistent IPC daemons.
 - **`terminal-full`** (default, `["core-runner", "agentops", "terminal-ipc"]`):

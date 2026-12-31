@@ -199,7 +199,7 @@ fn real_user_env_inheritance_and_os_write_boundary_hold_together() {
 }
 
 #[test]
-fn cow_snapshot_isolates_live_workspace_writes() {
+fn overlay_slot_isolates_live_workspace_writes() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
     let original = ws.path().join("README.txt");
@@ -209,19 +209,20 @@ fn cow_snapshot_isolates_live_workspace_writes() {
     let cap = kernel.mint_root_cap(rights::ALL, None);
 
     let mut spec = TaskSpec::command(
-        "cow-test",
+        "slot-test",
         "/bin/sh",
-        ["-c", "echo mutated > README.txt && cat README.txt"],
+        [
+            "-c",
+            "test -d \"$TMPDIR\" && test -d \"$CARGO_TARGET_DIR\" && echo mutated > README.txt && cat README.txt",
+        ],
     );
-    spec.write_boundary = WriteBoundary::CowSnapshot {
+    spec.write_boundary = WriteBoundary::OverlaySlot {
         workspace_root: ws.path().to_path_buf(),
-        allow_network: false,
-        allow_children: true,
     };
 
     let snap = kernel.execute_local_process(&cap, spec).unwrap();
     assert_eq!(snap.state, TaskState::Completed);
-    let cow_dir = snap.cow_workspace.expect("cow workspace path recorded");
+    let slot_dir = snap.slot_workspace.expect("slot workspace path recorded");
     let events = kernel.events_since(Some(&snap.task_id), 0, 64).unwrap();
     let stdout: String = events
         .iter()
@@ -233,24 +234,9 @@ fn cow_snapshot_isolates_live_workspace_writes() {
         })
         .collect();
     assert_eq!(stdout.trim(), "mutated");
-    assert!(
-        !cow_dir.exists(),
-        "ephemeral CoW overlay must be garbage-collected on exit"
-    );
-
-    // Deduplicated LayerStore commit retains the mutated checkpoint in CAS.
-    let store = orditela_sdk::layerfs::LayerStore::open(home.path()).unwrap();
-    let commit_id = store
-        .workspace_commit(&snap.task_id)
-        .unwrap()
-        .expect("checkpoint commit recorded");
-    let entries = store.commit_entries(&commit_id).unwrap();
-    let readme = entries
-        .iter()
-        .find(|e| e.rel_path == "README.txt")
-        .expect("README.txt entry present");
+    assert!(slot_dir.ends_with("slot-0/workspace"));
     assert_eq!(
-        String::from_utf8(store.read_blob(&readme.digest).unwrap()).unwrap(),
+        fs::read_to_string(slot_dir.join("README.txt")).unwrap(),
         "mutated\n"
     );
     assert_eq!(

@@ -1,5 +1,5 @@
 //! Slim `core-runner` execution engine integrating `Virtual-Agent`, `LayerFS`
-//! copy-on-write workspaces, mandatory full real user environment inheritance
+//! reusable slots, mandatory full real user environment inheritance
 //! (`EnvPolicy::Inherit`), and 4-layer binary-immutable `orditela-defense`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use a4aa::hooks::runtime::Decision as AheDecision;
 use a4aa_dialects as _;
 use ahe::HookEvent;
-use ahe::defense::{DefenseHookConfig, WORKSPACE_DEFENSE_TARGETS, mount_defense_hooks};
 use ahe::eval::{State as AheState, run_program as run_ahe_program};
 use ahe::model::{Expr as AheExpr, Handler as AheHandler, Program as AheProgram, Step as AheStep};
 use orditela_defense::{
@@ -23,7 +22,10 @@ use thiserror::Error;
 use virtual_agent::serve::{ResolvedCandidate, Selector, resolve_virtual_chain_at};
 
 use crate::host::{HostError, ensure_private_dir};
-use crate::layerfs::{GcPolicy, LayerCommit, LayerStore, WorkspaceOverlay};
+use crate::layerfs::{
+    BuildCacheSweepStats, CasGcStats, LayerStore, OverlaySlotLease, SlotPromotionOutcome,
+    SlotSyncStats, UndoOutcome, workspace_key_for,
+};
 
 /// Errors produced by [`CoreRunner`] and `Virtual-Agent` seal/resolution checks.
 #[derive(Debug, Error)]
@@ -623,57 +625,6 @@ impl CoreRunner {
         })
     }
 
-    /// Open a runner with native Line 3 hooks installed before admission.
-    /// Only the explicit workspace is modified. A failed mount aborts startup.
-    pub fn open_with_defense_hooks(
-        orditela_home: impl AsRef<Path>,
-        va_home: impl Into<PathBuf>,
-        workspace_root: &Path,
-        defense_binary: &Path,
-    ) -> Result<Self, RunnerError> {
-        let runner = Self::open(orditela_home, va_home)?;
-        runner.mount_workspace_defense_hooks(workspace_root, defense_binary)?;
-        Ok(runner)
-    }
-
-    /// Install the native PreToolUse bundle in a workspace or LayerFS work_dir.
-    /// The host supplies its trusted standalone orditela-defense executable.
-    pub fn mount_workspace_defense_hooks(
-        &self,
-        workspace_root: &Path,
-        defense_binary: &Path,
-    ) -> Result<ahe::install::InstallReport, RunnerError> {
-        let root = workspace_root.canonicalize()?;
-        let binary = defense_binary.canonicalize()?;
-        let metadata = binary.metadata()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return Err(
-                    DefenseError::InvalidInput("defense binary is not executable".into()).into(),
-                );
-            }
-        }
-        let invalid =
-            || DefenseError::InvalidInput("invalid workspace or defense binary path".into());
-        let workspace = root.to_str().ok_or_else(invalid)?;
-        if !root.is_dir()
-            || !metadata.is_file()
-            || workspace.contains("{harness}")
-            || binary.to_str().is_none_or(|s| s.contains("{harness}"))
-        {
-            return Err(invalid().into());
-        }
-        let config = DefenseHookConfig::for_binary(
-            "orditela-defense",
-            binary,
-            &["hook-check", "--workspace-root", workspace],
-        )
-        .with_targets(WORKSPACE_DEFENSE_TARGETS.iter().copied());
-        Ok(mount_defense_hooks(&root, &config).map_err(std::io::Error::other)?)
-    }
-
     pub fn orditela_home(&self) -> &Path {
         &self.orditela_home
     }
@@ -723,37 +674,129 @@ impl CoreRunner {
         self.defense_policy.evaluate_inbound(prompt)
     }
 
-    /// Provision an isolated zero-copy `LayerFS` CoW workspace overlay with a
-    /// deduplicated read-only CAS base and shared keyed warm build cache.
-    pub fn provision_layerfs_workspace(
+    /// Run directly with native OS strings, stripping only explicitly named keys.
+    pub fn execute_command(
         &self,
-        workspace_id: &str,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        options: &RunnerLaunchOptions,
+    ) -> Result<std::process::Output, RunnerError> {
+        let verdict = orditela_defense::evaluate_process_spawn(&self.defense_policy, program, args);
+        if verdict.is_blocked() {
+            return Err(RunnerError::DefenseRejected {
+                code: verdict
+                    .quarantine_error_code()
+                    .unwrap_or_else(|| "defense_rejected".into()),
+                detail: verdict
+                    .summary_message()
+                    .unwrap_or_else(|| "blocked by Orditela defense".into()),
+            });
+        }
+        let stripped = |key: &std::ffi::OsStr| {
+            options
+                .stripped_env_keys
+                .iter()
+                .any(|s| key.eq_ignore_ascii_case(s))
+        };
+        let mut cmd = std::process::Command::new(program);
+        crate::host::hide_console_window(&mut cmd);
+        cmd.current_dir(cwd)
+            .args(args)
+            .env_clear()
+            .envs(std::env::vars_os().filter(|(k, _)| !stripped(k)))
+            .envs(
+                options
+                    .env_overrides
+                    .iter()
+                    .filter(|(k, _)| !stripped(k.as_ref())),
+            );
+        if let Some(dir) = &options.build_cache_dir
+            && !stripped("CARGO_TARGET_DIR".as_ref())
+        {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        let target = self.orditela_home.join("defense-shims");
+        if let Some(shims) = self
+            .shim_dir()
+            .or_else(|| target.is_dir().then_some(target.as_path()))
+        {
+            let path = if stripped("PATH".as_ref()) {
+                None
+            } else {
+                options
+                    .env_overrides
+                    .get("PATH")
+                    .map(std::ffi::OsString::from)
+                    .or_else(|| std::env::var_os("PATH"))
+            };
+            cmd.env("PATH", prepend_shim_dir_to_path(shims, path.as_deref()))
+                .env(ORDITELA_DEFENSE_SHIM_DIR_ENV, shims);
+        }
+        Ok(cmd.output()?)
+    }
+    pub fn execute_in_slot(
+        &self,
+        slot: &OverlaySlotLease,
+        program: &str,
+        args: &[String],
+        options: &RunnerLaunchOptions,
+    ) -> Result<std::process::Output, RunnerError> {
+        let mut opts = options.clone();
+        opts.build_cache_dir = None;
+        opts.env_overrides.extend(slot.build_env_overrides(false));
+        self.execute_command(program, args, slot.work_dir(), &opts)
+    }
+    fn store(&self) -> Result<LayerStore, RunnerError> {
+        Ok(LayerStore::open(&self.orditela_home)?)
+    }
+    pub fn acquire_overlay_slot(
+        &self,
         source_root: &Path,
-        branch: Option<&str>,
-    ) -> Result<WorkspaceOverlay, RunnerError> {
-        let mut store = LayerStore::open(&self.orditela_home)?;
-        Ok(store.provision_workspace(workspace_id, source_root, branch)?)
+        max_slots: usize,
+    ) -> Result<OverlaySlotLease, RunnerError> {
+        Ok(self.store()?.acquire_overlay_slot(
+            &workspace_key_for(source_root),
+            source_root,
+            max_slots,
+        )?)
     }
-
-    /// Finalize a `LayerFS` workspace overlay, committing modified files into
-    /// CAS and running automatic snapshot GC according to `gc_policy`.
-    pub fn finish_layerfs_workspace(
-        &self,
-        workspace_id: &str,
-        succeeded: bool,
-        gc_policy: GcPolicy,
-    ) -> Result<Option<LayerCommit>, RunnerError> {
-        let mut store = LayerStore::open(&self.orditela_home)?;
-        Ok(store.finish_workspace(workspace_id, succeeded, gc_policy)?)
+    pub fn release_overlay_slot(&self, lease: OverlaySlotLease) -> Result<(), RunnerError> {
+        Ok(self.store()?.release_overlay_slot(lease)?)
     }
-
-    /// Sweep expired/orphaned `LayerFS` overlays not in `active_workspace_ids`.
-    pub fn sweep_stale_workspaces(
+    pub fn sync_slot_to_tree(
         &self,
-        active_workspace_ids: &BTreeSet<String>,
-    ) -> Result<usize, RunnerError> {
-        let mut store = LayerStore::open(&self.orditela_home)?;
-        Ok(store.sweep_stale_workspaces(active_workspace_ids)?)
+        lease: &mut OverlaySlotLease,
+        hash: &str,
+    ) -> Result<SlotSyncStats, RunnerError> {
+        Ok(self.store()?.sync_slot_to_tree(lease, hash)?)
+    }
+    pub fn promote_slot_to_live<F>(
+        &self,
+        lease: &mut OverlaySlotLease,
+        live_root: &Path,
+        turn_id: &str,
+        verify_fn: Option<F>,
+    ) -> Result<SlotPromotionOutcome, RunnerError>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
+        Ok(self
+            .store()?
+            .promote_slot_to_live(lease, live_root, turn_id, verify_fn)?)
+    }
+    pub fn undo_operation(&self, root: &Path, id: &str) -> Result<UndoOutcome, RunnerError> {
+        Ok(self.store()?.undo_operation(root, id)?)
+    }
+    pub fn sweep_build_cache(&self, budget: u64) -> Result<BuildCacheSweepStats, RunnerError> {
+        Ok(self.store()?.sweep_build_cache(budget)?)
+    }
+    pub fn gc_cas_generational(
+        &self,
+        keep: std::time::Duration,
+        max_bytes: u64,
+    ) -> Result<CasGcStats, RunnerError> {
+        Ok(self.store()?.gc_cas_generational(keep, max_bytes)?)
     }
 
     /// Resolve a `Virtual-Agent` binding or profile selector at `now`.

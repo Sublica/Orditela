@@ -1532,7 +1532,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "orditela-broker"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-core",
  "orditela-sandbox",
@@ -1541,11 +1541,11 @@ dependencies = [
 
 [[package]]
 name = "orditela-core"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "orditela-defense"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aor-defense-core",
  "serde",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-driver"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-core",
  "orditela-defense",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-evolution"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-policy-eval",
  "orditela-policy-ir",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-headless"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-core",
  "orditela-sdk",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-local"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-core",
  "orditela-sdk",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-policy-eval"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-policy-ir",
  "serde",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-policy-ir"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-sandbox"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-sdk"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "a4aa",
  "a4aa-claude",
@@ -1640,6 +1640,7 @@ dependencies = [
  "aor-store",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "nomosica",
  "orditela-core",
  "orditela-defense",
@@ -1663,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-shell"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-core",
  "orditela-sandbox",
@@ -1672,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-shim"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "orditela-core",
  "orditela-sandbox",

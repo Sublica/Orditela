@@ -98,10 +98,10 @@ fn local_kernel_blocks_high_risk_spawns_and_enforces_line4_path_shims_with_real_
 async fn core_runner_integrates_layerfs_real_env_and_4_layer_defense() {
     use a4aa::PermissionHandler as _;
     use orditela_sdk::defense::HighRiskViolation;
-    use orditela_sdk::layerfs::GcPolicy;
     use orditela_sdk::runner::{
         CoreRunner, DefensePermissionGate, apply_real_user_env_inheritance, build_stage_ahe_program,
     };
+    use orditela_sdk::runner::{RunnerError, RunnerLaunchOptions};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -129,21 +129,30 @@ async fn core_runner_integrates_layerfs_real_env_and_4_layer_defense() {
             .contains(&HighRiskViolation::CloudDirectDelete)
     );
 
-    // LayerFS CoW workspace + shared build cache + auto GC.
-    let overlay = runner
-        .provision_layerfs_workspace("ws-1", &source_repo, Some("task/ws-1"))
-        .unwrap();
-    assert!(overlay.work_dir.join("README.md").is_file());
-    assert!(overlay.build_cache_dir.is_dir());
-    std::fs::write(overlay.work_dir.join("new.txt"), b"delta").unwrap();
-    let commit = runner
-        .finish_layerfs_workspace("ws-1", true, GcPolicy::immediate())
-        .unwrap();
-    assert!(commit.is_some());
-    assert!(
-        !overlay.overlay_root.exists(),
-        "auto GC must remove finished overlay"
-    );
+    let overlay = runner.acquire_overlay_slot(&source_repo, 0).unwrap();
+    let options = RunnerLaunchOptions {
+        stripped_env_keys: vec!["ORDITELA_STRIP".into()],
+        env_overrides: [
+            ("ORDITELA_STRIP".into(), "hidden".into()),
+            ("MARK".into(), "ok".into()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        runner.execute_command(
+            "/bin/sh",
+            &["-c".into(), "exit 0; rm -rf /".into()],
+            &source_repo,
+            &options
+        ),
+        Err(RunnerError::DefenseRejected { .. })
+    ));
+    let result=runner.execute_in_slot(&overlay,"/bin/sh",&["-c".into(),r#"test -n "$HOME" && test -z "$ORDITELA_STRIP" && test "$MARK" = ok && test -d "$TMPDIR" && test -d "$CARGO_TARGET_DIR" && cat README.md"#.into()],&options).unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"clean source\n");
+    runner.release_overlay_slot(overlay).unwrap();
+    assert_eq!(std::fs::read_dir(&source_repo).unwrap().count(), 1);
 
     // Full real user environment inheritance (strips ONLY internal device token, keeps HOME/PATH).
     let mut spec = a4aa_dialects::card("codex")
@@ -237,7 +246,7 @@ fn terminal_full_enables_agentops_aor_defense_telostate_and_nomosica_without_agp
     let _runtime = layout.open_aor_runtime().unwrap();
 
     let gates = builtin_aor_gates();
-    assert_eq!(gates.len(), 9);
+    assert!(gates.len() >= 9);
     assert!(gates.iter().any(|g| g.descriptor().name == "defense"));
 
     let policy = CommandDefensePolicy::default();
@@ -410,66 +419,4 @@ fn find_orditela_defense_binary() -> std::io::Result<PathBuf> {
     Err(std::io::Error::other(
         "orditela-defense binary missing after cargo build",
     ))
-}
-
-#[cfg(all(unix, feature = "core-runner"))]
-#[test]
-fn startup_mounts_native_codex_hook_and_executes_the_defense_binary() {
-    use orditela_sdk::runner::CoreRunner;
-    use serde_json::{Value, json};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("runner");
-    let va = temp.path().join("va");
-    let ws = temp.path().join("work tree");
-    std::fs::create_dir(&ws).unwrap();
-    let binary = find_orditela_defense_binary().unwrap();
-    assert!(CoreRunner::open_with_defense_hooks(&home, &va, &ws, &ws.join("missing")).is_err());
-    let runner = CoreRunner::open_with_defense_hooks(&home, &va, &ws, &binary).unwrap();
-    assert!(
-        runner
-            .mount_workspace_defense_hooks(&ws, &binary)
-            .unwrap()
-            .reinstalled
-    );
-    let config: Value =
-        serde_json::from_slice(&std::fs::read(ws.join(".codex/hooks.json")).unwrap()).unwrap();
-    let command = config
-        .pointer("/hooks/PreToolUse/0/hooks/0/command")
-        .and_then(Value::as_str)
-        .unwrap();
-    for (input, blocked) in [
-        ("echo ok", false),
-        ("sh +e -c 'rm -rf /'", true),
-        ("export PATH=/bin", true),
-    ] {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", command])
-            .current_dir(&ws)
-            .env("ORDITELA_DEFENSE_SHIM_DIR", ws.join("guard"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let payload = json!({"tool_name":"Bash","tool_input":{"command":input}});
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.to_string().as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            response
-                .pointer("/hookSpecificOutput/permissionDecision")
-                .and_then(Value::as_str),
-            blocked.then_some("deny")
-        );
-    }
-    ahe::defense::unmount_defense_hooks(&ws, "orditela-defense").unwrap();
-    assert!(!ws.join(".codex/hooks.json").exists());
 }

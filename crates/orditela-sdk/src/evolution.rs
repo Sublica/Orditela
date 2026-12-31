@@ -2,8 +2,8 @@
 //! `orditela-sdk`.
 //!
 //! Re-exports all deterministic guard primitives from [`orditela_evolution`]
-//! and pairs them with isolated workspace execution
-//! ([`WriteBoundary::CowSnapshot`] / [`WriteBoundary::ConfinedRoot`]),
+//! and pairs them with native or explicitly confined gates
+//! ([`EvolutionIsolation::OverlaySlot`] / [`WriteBoundary::ConfinedRoot`]),
 //! real toolchain environment inheritance ([`EnvPolicy::Inherit`]), structured
 //! [`SupervisionEvent`] milestones persisted in [`LocalKernel`], and safe git
 //! branch promotion.
@@ -43,7 +43,7 @@ pub fn named_evolution_gates(name: &str) -> Option<Vec<GateCommandSpec>> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod runner {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::fs::{self, File};
     use std::io::Read as _;
     use std::path::{Path, PathBuf};
@@ -63,29 +63,24 @@ mod runner {
     use crate::host::{
         CapId, EnvPolicy, HostError, LocalKernel, SupervisionEvent, SupervisionEventKind, TaskSpec,
         TaskState, WriteBoundary, canonicalize_clean, canonicalize_clean_or_self,
-        hide_console_window, now_unix_ms, rights, spawn_supervised_process_with_extra_roots,
+        hide_console_window, now_unix_ms, rights, spawn_supervised_process,
     };
-    use crate::layerfs::{GcPolicy, LayerStore, STREAM_CHUNK_BYTES, is_excluded_dir_name};
+    use crate::layerfs::{
+        LayerStore, OverlaySlotLease, STREAM_CHUNK_BYTES, is_excluded_dir_name, workspace_key_for,
+    };
 
     fn default_true() -> bool {
         true
     }
 
-    /// Isolated workspace boundary required for every autonomous evolution
-    /// evaluation. Unrestricted in-place execution is intentionally
-    /// unrepresentable.
-    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-    #[serde(tag = "mode", rename_all = "snake_case")]
+    /// Native gates by default. Remote workers can opt into OS confinement.
+    #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
     pub enum EvolutionIsolation {
-        /// Clone `workspace_root` into an isolated copy-on-write snapshot under
-        /// `$ORDITELA_HOME/cow/<evolution_id>/workspace` and OS-confine all
-        /// gate writes to that snapshot root.
-        CowSnapshot {
-            #[serde(default)]
-            allow_network: bool,
-            #[serde(default = "default_true")]
-            allow_children: bool,
-        },
+        #[default]
+        OverlaySlot,
+        /// Only for caller-supplied non-mutating checks.
+        InPlace,
         /// OS-confine all gate writes to an explicit `writable_root` that must
         /// contain `workspace_root`.
         ConfinedRoot {
@@ -95,15 +90,6 @@ mod runner {
             #[serde(default = "default_true")]
             allow_children: bool,
         },
-    }
-
-    impl Default for EvolutionIsolation {
-        fn default() -> Self {
-            Self::CowSnapshot {
-                allow_network: false,
-                allow_children: true,
-            }
-        }
     }
 
     /// Request to evaluate a candidate workspace against the Three-Tier
@@ -131,7 +117,7 @@ mod runner {
     }
 
     impl EvolutionRequest {
-        /// Construct a standard isolated `CowSnapshot` + `EnvPolicy::Inherit`
+        /// Construct a standard isolated `OverlaySlot` + `EnvPolicy::Inherit`
         /// evaluation request for `workspace_root` targeting `target_branch`.
         pub fn new(
             workspace_root: impl Into<PathBuf>,
@@ -201,7 +187,7 @@ mod runner {
 
     impl LocalKernel {
         /// Evaluate a candidate workspace through the Three-Tier Self-Evolution
-        /// Guard inside an isolated `CowSnapshot` or `ConfinedRoot` workspace.
+        /// Guard with the requested execution mode, defaulting to `OverlaySlot`.
         pub fn evaluate_evolution(
             &mut self,
             cap: &CapId,
@@ -222,7 +208,7 @@ mod runner {
                 cap,
                 rights::EVOLVE_CANDIDATE | rights::ADMIT_TASK | rights::EXEC_PROCESS,
             )?;
-            check_cap_evolution_root(cap, &request.workspace_root)?;
+            check_cap_evolution_root(cap, &request)?;
             let home = self.home().to_path_buf();
             let mut sink = DirectKernelSink(self);
             run_evolution_pipeline(
@@ -253,19 +239,26 @@ mod runner {
                 cap,
                 rights::EVOLVE_CANDIDATE | rights::ADMIT_TASK | rights::EXEC_PROCESS,
             )?;
-            check_cap_evolution_root(cap, &promote.request.workspace_root)?;
+            check_cap_evolution_root(cap, &promote.request)?;
             let home = self.home().to_path_buf();
             let mut sink = DirectKernelSink(self);
             run_evolution_pipeline(&mut sink, &home, promote, true, approval_cap, None)
         }
     }
 
-    fn check_cap_evolution_root(cap: &CapId, workspace_root: &Path) -> Result<(), HostError> {
+    fn check_cap_evolution_root(cap: &CapId, request: &EvolutionRequest) -> Result<(), HostError> {
         let Some(cap_root) = cap.writable_root() else {
             return Ok(());
         };
-        let target = canonicalize_clean_or_self(workspace_root);
-        if !target.starts_with(cap_root) {
+        let EvolutionIsolation::ConfinedRoot { writable_root, .. } = &request.isolation else {
+            return Err(HostError::PermissionDenied(
+                "root-restricted capabilities require explicit confinement",
+            ));
+        };
+        let target = canonicalize_clean_or_self(&request.workspace_root);
+        if !target.starts_with(cap_root)
+            || !canonicalize_clean(writable_root)?.starts_with(cap_root)
+        {
             return Err(HostError::PermissionDenied(
                 "evolution workspace_root escapes capability boundary",
             ));
@@ -274,18 +267,10 @@ mod runner {
     }
 
     struct PreparedWorkspace {
-        /// OS-confined writable root passed to `WriteBoundary::ConfinedRoot`.
-        confined_root: PathBuf,
-        /// Directory where gate commands run (contains the repo files).
         work_dir: PathBuf,
-        /// Optional temporary directory inside `confined_root` for `CowSnapshot`.
-        tmp_dir: Option<PathBuf>,
-        /// Optional Cargo target directory inside `confined_root` for `CowSnapshot`.
-        target_dir: Option<PathBuf>,
-        allow_network: bool,
-        allow_children: bool,
+        boundary: WriteBoundary,
         boundary_mode: &'static str,
-        cow_workspace: Option<PathBuf>,
+        slot: Option<OverlaySlotLease>,
     }
 
     fn emit_event(
@@ -436,8 +421,7 @@ mod runner {
         // Compute deterministic candidate SHA-256 and prepare isolated workspace
         // WITHOUT holding any kernel mutex.
         let candidate_sha256 = compute_candidate_sha256(&workspace_root, &normalized_paths)?;
-        let prepared =
-            prepare_isolated_workspace(home, &evolution_id, &workspace_root, &req.isolation)?;
+        let prepared = prepare_isolated_workspace(home, &workspace_root, &req.isolation)?;
         let isolated_ws_str = prepared.work_dir.to_string_lossy().into_owned();
 
         sink.with_kernel(|k| {
@@ -446,7 +430,7 @@ mod runner {
                 TaskState::Running,
                 None,
                 None,
-                prepared.cow_workspace.as_deref(),
+                prepared.slot.as_ref().map(OverlaySlotLease::work_dir),
             )
         })?;
         emit_event(
@@ -475,15 +459,8 @@ mod runner {
                 },
             )?;
 
-            let record = execute_single_gate(
-                home,
-                &evolution_id,
-                idx,
-                gate_spec,
-                &prepared,
-                &req.env_policy,
-                caller_env,
-            )?;
+            let record =
+                execute_single_gate(home, gate_spec, &prepared, &req.env_policy, caller_env)?;
 
             emit_event(
                 sink,
@@ -612,53 +589,36 @@ mod runner {
             }
         }
 
-        // Automatically commit final checkpoint and GC the ephemeral CoW
-        // overlay workspace on exit (retaining deduplicated CAS commits and
-        // preserving the shared warm build cache).
-        if prepared.cow_workspace.is_some()
-            && let Ok(mut store) = LayerStore::open(home)
-        {
-            let succeeded = !matches!(
-                receipt.status,
-                PromotionStatus::GatesFailed | PromotionStatus::KernelBoundaryFrozen
-            );
-            if store
-                .finish_workspace(&evolution_id, succeeded, GcPolicy::default())
-                .is_err()
-            {
-                eprintln!("orditela: finish_workspace failed");
-            }
-        }
-
         Ok(receipt)
     }
 
     fn prepare_isolated_workspace(
         home: &Path,
-        evolution_id: &str,
+
         workspace_root: &Path,
         isolation: &EvolutionIsolation,
     ) -> Result<PreparedWorkspace, HostError> {
         match isolation {
-            EvolutionIsolation::CowSnapshot {
-                allow_network,
-                allow_children,
-            } => {
-                let mut store = LayerStore::open(home)?;
-                let branch = format!("evolution/{evolution_id}");
-                let overlay =
-                    store.provision_workspace(evolution_id, workspace_root, Some(&branch))?;
+            EvolutionIsolation::OverlaySlot => {
+                // Acquisition ingests and syncs the candidate before returning.
+                let slot = LayerStore::open(home)?.acquire_overlay_slot(
+                    &workspace_key_for(workspace_root),
+                    workspace_root,
+                    0,
+                )?;
                 Ok(PreparedWorkspace {
-                    confined_root: overlay.overlay_root,
-                    work_dir: overlay.work_dir.clone(),
-                    tmp_dir: Some(overlay.tmp_dir),
-                    target_dir: Some(overlay.build_cache_dir),
-                    allow_network: *allow_network,
-                    allow_children: *allow_children,
-                    boundary_mode: "cow_snapshot",
-                    cow_workspace: Some(overlay.work_dir),
+                    work_dir: slot.work_dir().to_owned(),
+                    slot: Some(slot),
+                    boundary: WriteBoundary::Unrestricted,
+                    boundary_mode: "overlay_slot",
                 })
             }
+            EvolutionIsolation::InPlace => Ok(PreparedWorkspace {
+                work_dir: workspace_root.into(),
+                boundary: WriteBoundary::Unrestricted,
+                boundary_mode: "in_place",
+                slot: None,
+            }),
             EvolutionIsolation::ConfinedRoot {
                 writable_root,
                 allow_network,
@@ -682,14 +642,14 @@ mod runner {
                     ));
                 }
                 Ok(PreparedWorkspace {
-                    confined_root: canon_root,
-                    work_dir: workspace_root.to_path_buf(),
-                    tmp_dir: None,
-                    target_dir: None,
-                    allow_network: *allow_network,
-                    allow_children: *allow_children,
+                    work_dir: workspace_root.into(),
+                    slot: None,
                     boundary_mode: "confined_root",
-                    cow_workspace: None,
+                    boundary: WriteBoundary::ConfinedRoot {
+                        writable_root: canon_root,
+                        allow_network: *allow_network,
+                        allow_children: *allow_children,
+                    },
                 })
             }
         }
@@ -697,8 +657,7 @@ mod runner {
 
     fn execute_single_gate(
         home: &Path,
-        evolution_id: &str,
-        gate_index: usize,
+
         gate_spec: &GateCommandSpec,
         prepared: &PreparedWorkspace,
         env_policy: &EnvPolicy,
@@ -722,36 +681,16 @@ mod runner {
             None => prepared.work_dir.clone(),
         };
 
-        let resolved_env = match (env_policy, &prepared.tmp_dir, &prepared.target_dir) {
-            (EnvPolicy::Inherit, Some(tmp), Some(target)) => {
-                let mut overrides = BTreeMap::new();
-                let tmp_str = tmp.to_string_lossy().into_owned();
-                overrides.insert("TMPDIR".to_owned(), tmp_str.clone());
-                overrides.insert("TEMP".to_owned(), tmp_str.clone());
-                overrides.insert("TMP".to_owned(), tmp_str);
-                overrides.insert(
-                    "CARGO_TARGET_DIR".to_owned(),
-                    target.to_string_lossy().into_owned(),
-                );
-                EnvPolicy::InheritWithOverrides(overrides)
+        let mut resolved_env = env_policy.clone();
+        if let Some(slot) = &prepared.slot {
+            let vars = slot.build_env_overrides(false);
+            match &mut resolved_env {
+                EnvPolicy::Inherit => resolved_env = EnvPolicy::InheritWithOverrides(vars),
+                EnvPolicy::InheritWithOverrides(map) | EnvPolicy::ExplicitOnly(map) => {
+                    map.extend(vars)
+                }
             }
-            (EnvPolicy::InheritWithOverrides(existing), Some(tmp), Some(target)) => {
-                let mut merged = existing.clone();
-                let tmp_str = tmp.to_string_lossy().into_owned();
-                merged
-                    .entry("TMPDIR".to_owned())
-                    .or_insert_with(|| tmp_str.clone());
-                merged
-                    .entry("TEMP".to_owned())
-                    .or_insert_with(|| tmp_str.clone());
-                merged.entry("TMP".to_owned()).or_insert(tmp_str);
-                merged
-                    .entry("CARGO_TARGET_DIR".to_owned())
-                    .or_insert_with(|| target.to_string_lossy().into_owned());
-                EnvPolicy::InheritWithOverrides(merged)
-            }
-            (other, _, _) => other.clone(),
-        };
+        }
 
         let mut spec = TaskSpec::command(
             "evolution-gate",
@@ -760,22 +699,9 @@ mod runner {
         );
         spec.cwd = Some(cwd);
         spec.env_policy = resolved_env;
-        spec.write_boundary = WriteBoundary::ConfinedRoot {
-            writable_root: prepared.confined_root.clone(),
-            allow_network: prepared.allow_network,
-            allow_children: prepared.allow_children,
-        };
-
-        let extra_roots: Vec<PathBuf> = prepared.target_dir.iter().cloned().collect();
+        spec.write_boundary = prepared.boundary.clone();
         let start = Instant::now();
-        let gate_task_id = format!("{evolution_id}-gate-{gate_index}");
-        match spawn_supervised_process_with_extra_roots(
-            home,
-            &gate_task_id,
-            &spec,
-            caller_env,
-            &extra_roots,
-        ) {
+        match spawn_supervised_process(home, &spec, caller_env) {
             Ok(spawned) => {
                 let (stdout, stderr, code) = spawned.wait_and_collect()?;
                 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -825,7 +751,7 @@ mod runner {
     fn git_command(dir: &Path) -> Command {
         let mut cmd = Command::new("git");
         hide_console_window(&mut cmd);
-        cmd.arg("-C").arg(dir);
+        cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir);
         cmd
     }
 

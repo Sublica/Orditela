@@ -143,7 +143,7 @@ fn development_branch_requires_all_gates_zero_then_auto_promotes() {
                 passing_gate("cargo-test", GateKind::Test),
                 failing_gate("attribution-hygiene", GateKind::AttributionHygiene, 2),
             ],
-            isolated_workspace: Some("/tmp/cow".into()),
+            isolated_workspace: Some("/tmp/slot-0/workspace".into()),
             human_approval: None,
             timestamp_ms: 2000,
         },
@@ -170,7 +170,7 @@ fn development_branch_requires_all_gates_zero_then_auto_promotes() {
                 passing_gate("attribution-hygiene", GateKind::AttributionHygiene),
                 passing_gate("privacy-static", GateKind::PrivacyStatic),
             ],
-            isolated_workspace: Some("/tmp/cow".into()),
+            isolated_workspace: Some("/tmp/slot-0/workspace".into()),
             human_approval: None,
             timestamp_ms: 3000,
         },
@@ -261,4 +261,10 @@ fn protected_branch_always_requires_verified_human_approval_even_when_gates_pass
         approved.verdict,
         EvolutionVerdict::ApprovedRelease { ref approver, .. } if approver == "maintainer"
     ));
+}
+
+#[test]
+fn rule_only_preserves_default_gate_policy() {
+    assert!(orditela_evolution::EvolutionPolicy::default().require_non_empty_gates);
+    assert!(!orditela_evolution::EvolutionPolicy::rule_only().require_non_empty_gates);
 }

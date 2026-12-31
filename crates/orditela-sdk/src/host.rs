@@ -7,7 +7,7 @@
 //!   safety (`Unsent` / `InDoubt` / `Settled`, zero blind replay of `InDoubt`);
 //! - Real user environment inheritance by default (`EnvPolicy::Inherit` /
 //!   `InheritWithOverrides`) paired with OS filesystem write-boundary guards
-//!   (`WriteBoundary::ConfinedRoot` / `CowSnapshot`) and optional memory caps;
+//!   only for explicit remote confinement, plus native overlay slots;
 //! - Durable `yield` / `resume` checkpoints and bounded-cursor supervision
 //!   events.
 
@@ -34,7 +34,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::layerfs::{GcPolicy, LayerStore, is_excluded_dir_name};
+use crate::layerfs::{LayerStore, OverlaySlotLease, workspace_key_for};
 
 /// Rights bits used by the host-neutral [`CapabilityBroker`].
 pub mod rights {
@@ -350,15 +350,10 @@ pub enum WriteBoundary {
         #[serde(default = "default_true", alias = "allowChildren")]
         allow_children: bool,
     },
-    /// Copy-on-write snapshot of `workspace_root` confined to the cloned
-    /// snapshot directory so the live workspace is never mutated in place.
-    CowSnapshot {
+    /// Native execution with a reusable working directory.
+    OverlaySlot {
         #[serde(alias = "workspaceRoot")]
         workspace_root: PathBuf,
-        #[serde(default = "default_true", alias = "allowNetwork")]
-        allow_network: bool,
-        #[serde(default = "default_true", alias = "allowChildren")]
-        allow_children: bool,
     },
 }
 
@@ -488,21 +483,15 @@ fn decode_write_boundary_strict(value: Value) -> Result<WriteBoundary, String> {
                 allow_children: parse_bool(allow_children, "allow_children")?,
             })
         }
-        "cow_snapshot" => {
-            let root = workspace_root
+        "overlay_slot" => {
+            if writable_root.is_some() || allow_network.is_some() || allow_children.is_some() {
+                return Err("overlay_slot does not accept confinement fields".into());
+            }
+            let workspace_root = workspace_root
                 .and_then(|v| v.as_str().map(PathBuf::from))
                 .filter(|p| !p.as_os_str().is_empty())
-                .ok_or("write_boundary mode 'cow_snapshot' requires 'workspace_root'")?;
-            if writable_root.is_some() {
-                return Err(
-                    "write_boundary mode 'cow_snapshot' does not accept 'writable_root'".into(),
-                );
-            }
-            Ok(WriteBoundary::CowSnapshot {
-                workspace_root: root,
-                allow_network: parse_bool(allow_network, "allow_network")?,
-                allow_children: parse_bool(allow_children, "allow_children")?,
-            })
+                .ok_or("overlay_slot requires workspace_root")?;
+            Ok(WriteBoundary::OverlaySlot { workspace_root })
         }
         other => Err(format!("unknown write_boundary mode '{other}'")),
     }
@@ -903,7 +892,7 @@ pub struct TaskSnapshot {
     pub cancel_requested: bool,
     pub last_seq: u64,
     pub yield_checkpoint: Option<YieldCheckpointView>,
-    pub cow_workspace: Option<PathBuf>,
+    pub slot_workspace: Option<PathBuf>,
 }
 
 /// One durable event emitted onto the supervision stream.
@@ -1073,7 +1062,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     pid INTEGER,
     exit_code INTEGER,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
-    cow_workspace TEXT,
+    slot_workspace TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
@@ -1159,6 +1148,14 @@ impl LocalKernel {
              PRAGMA foreign_keys=ON;",
         )?;
         conn.execute_batch(KERNEL_SCHEMA)?;
+        // Preserve existing task ledgers across the workspace layout change.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='slot_workspace')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE tasks ADD COLUMN slot_workspace TEXT;")?;
+        }
         Ok(Self {
             home,
             conn,
@@ -1467,15 +1464,9 @@ impl LocalKernel {
                 }
                 Ok(())
             }
-            WriteBoundary::CowSnapshot { workspace_root, .. } => {
-                let target = canonicalize_clean_or_self(workspace_root);
-                if !target.starts_with(cap_root) {
-                    return Err(HostError::PermissionDenied(
-                        "requested workspace_root escapes capability boundary",
-                    ));
-                }
-                Ok(())
-            }
+            WriteBoundary::OverlaySlot { .. } => Err(HostError::PermissionDenied(
+                "root-restricted capabilities require explicit confinement",
+            )),
         }
     }
 
@@ -1589,17 +1580,17 @@ impl LocalKernel {
         state: TaskState,
         pid: Option<u32>,
         exit_code: Option<i32>,
-        cow_workspace: Option<&Path>,
+        slot_workspace: Option<&Path>,
     ) -> Result<(), HostError> {
         let now = i64::try_from(now_unix_ms())
             .map_err(|_| HostError::Storage("clock out of range".into()))?;
-        let cow_str = cow_workspace.map(|p| p.to_string_lossy().into_owned());
+        let slot_str = slot_workspace.map(|p| p.to_string_lossy().into_owned());
         self.conn.execute(
             "UPDATE tasks
              SET state=?2,
                  pid=COALESCE(?3, pid),
                  exit_code=COALESCE(?4, exit_code),
-                 cow_workspace=COALESCE(?5, cow_workspace),
+                 slot_workspace=COALESCE(?5, slot_workspace),
                  updated_at_ms=?6
              WHERE task_id=?1",
             params![
@@ -1607,7 +1598,7 @@ impl LocalKernel {
                 state.as_str(),
                 pid.map(i64::from),
                 exit_code.map(i64::from),
-                cow_str,
+                slot_str,
                 now
             ],
         )?;
@@ -1963,12 +1954,12 @@ impl LocalKernel {
             pid: Option<i64>,
             exit_code: Option<i64>,
             cancel_requested: i64,
-            cow_workspace: Option<String>,
+            slot_workspace: Option<String>,
         }
         let row = self
             .conn
             .query_row(
-                "SELECT domain, state, pid, exit_code, cancel_requested, cow_workspace
+                "SELECT domain, state, pid, exit_code, cancel_requested, slot_workspace
                  FROM tasks WHERE task_id=?1",
                 params![task_id],
                 |r| {
@@ -1978,7 +1969,7 @@ impl LocalKernel {
                         pid: r.get(2)?,
                         exit_code: r.get(3)?,
                         cancel_requested: r.get(4)?,
-                        cow_workspace: r.get(5)?,
+                        slot_workspace: r.get(5)?,
                     })
                 },
             )
@@ -1989,7 +1980,7 @@ impl LocalKernel {
             pid,
             exit_code,
             cancel_requested,
-            cow_workspace,
+            slot_workspace,
         }) = row
         else {
             return Err(HostError::NotFound(format!("task '{task_id}' not found")));
@@ -2045,7 +2036,7 @@ impl LocalKernel {
             cancel_requested: cancel_requested != 0,
             last_seq,
             yield_checkpoint,
-            cow_workspace: cow_workspace.map(PathBuf::from),
+            slot_workspace: slot_workspace.map(PathBuf::from),
         })
     }
 
@@ -2186,7 +2177,7 @@ impl LocalKernel {
         let snap = self.admit_task_unchecked(spec.clone())?;
         let task_id = snap.task_id.clone();
 
-        let spawned = match spawn_supervised_process(&self.home, &task_id, &spec, None) {
+        let spawned = match spawn_supervised_process(&self.home, &spec, None) {
             Ok(proc) => proc,
             Err(err) => {
                 if self
@@ -2222,13 +2213,13 @@ impl LocalKernel {
             }
         };
         let pid = spawned.pid();
-        let has_cow = spawned.cow_workspace().is_some();
+
         self.update_task_runtime(
             &task_id,
             TaskState::Running,
             Some(pid),
             None,
-            spawned.cow_workspace(),
+            spawned.slot_workspace(),
         )?;
         self.append_event(&task_id, SupervisionEventKind::ProcessSpawned { pid })?;
 
@@ -2244,19 +2235,7 @@ impl LocalKernel {
         } else {
             TaskState::Failed
         };
-        if has_cow
-            && spec.metadata.get("orditela.cow.retain").map(String::as_str) != Some("true")
-            && let Ok(mut store) = LayerStore::open(&self.home)
-            && store
-                .finish_workspace(
-                    &task_id,
-                    final_state == TaskState::Completed,
-                    GcPolicy::default(),
-                )
-                .is_err()
-        {
-            eprintln!("orditela: finish_workspace failed");
-        }
+
         self.update_task_runtime(&task_id, final_state, Some(pid), status_code, None)?;
         self.append_event(
             &task_id,
@@ -2299,11 +2278,10 @@ fn read_output_log_slice(
 pub(crate) enum SpawnedProcess {
     Direct {
         child: Child,
-        cow_workspace: Option<PathBuf>,
+        slot: Option<Box<OverlaySlotLease>>,
     },
     Confined {
         confined: orditela_sandbox::Confined,
-        cow_workspace: Option<PathBuf>,
     },
 }
 
@@ -2315,11 +2293,10 @@ impl SpawnedProcess {
         }
     }
 
-    pub(crate) fn cow_workspace(&self) -> Option<&Path> {
+    pub(crate) fn slot_workspace(&self) -> Option<&Path> {
         match self {
-            Self::Direct { cow_workspace, .. } | Self::Confined { cow_workspace, .. } => {
-                cow_workspace.as_deref()
-            }
+            Self::Direct { slot, .. } => slot.as_ref().map(|s| s.work_dir()),
+            Self::Confined { .. } => None,
         }
     }
 
@@ -2394,97 +2371,13 @@ impl SpawnedProcess {
     }
 }
 
-/// Clone `src` into `dst` using native OS copy-on-write reflinks per file
-/// (`clonefile(2)` on macOS APFS, `FICLONE` on Linux), excluding heavy
-/// ephemeral build/cache directories (`target/`, `node_modules/`, etc.).
-#[allow(dead_code)]
-pub(crate) fn clone_cow_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            if name.to_str().is_some_and(is_excluded_dir_name) {
-                continue;
-            }
-            clone_cow_tree(&entry.path(), &dst.join(&name))?;
-        } else if file_type.is_symlink() {
-            let link_target = fs::read_link(entry.path())?;
-            let link_dst = dst.join(&name);
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(link_target, link_dst)?;
-            }
-            #[cfg(windows)]
-            {
-                let src_path = entry.path();
-                let resolved = if link_target.is_absolute() {
-                    link_target.clone()
-                } else {
-                    src_path.parent().unwrap_or(src).join(&link_target)
-                };
-                let is_dir = resolved.is_dir();
-                let sym_res = if is_dir {
-                    std::os::windows::fs::symlink_dir(&link_target, &link_dst)
-                } else {
-                    std::os::windows::fs::symlink_file(&link_target, &link_dst)
-                };
-                if let Err(err) = sym_res {
-                    if err.raw_os_error() == Some(1314) {
-                        if is_dir {
-                            if !link_dst.starts_with(&resolved) {
-                                clone_cow_tree(&resolved, &link_dst)?;
-                            } else {
-                                return Err(err);
-                            }
-                        } else if resolved.is_file() {
-                            if fs::hard_link(&resolved, &link_dst).is_err() {
-                                fs::copy(&resolved, &link_dst)?;
-                            }
-                        } else {
-                            return Err(err);
-                        }
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = (link_target, link_dst);
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "symlinks are not supported on this platform",
-                ));
-            }
-        } else {
-            let target = dst.join(&name);
-            if orditela_sandbox::clone_file(&entry.path(), &target).is_err() {
-                fs::copy(entry.path(), &target)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Spawn a local process honoring `spec.env_policy` (inheriting the full real
 /// user environment by default), `spec.write_boundary`, and `spec.memory_limits`.
 pub(crate) fn spawn_supervised_process(
     home: &Path,
-    task_id: &str,
-    spec: &TaskSpec,
-    caller_env: Option<&[(String, String)]>,
-) -> Result<SpawnedProcess, HostError> {
-    spawn_supervised_process_with_extra_roots(home, task_id, spec, caller_env, &[])
-}
 
-pub(crate) fn spawn_supervised_process_with_extra_roots(
-    home: &Path,
-    task_id: &str,
     spec: &TaskSpec,
     caller_env: Option<&[(String, String)]>,
-    extra_writable_roots: &[PathBuf],
 ) -> Result<SpawnedProcess, HostError> {
     // Mandatory binary-immutable runtime execution defense gate:
     // High-risk rules ALWAYS run unconditionally and cannot be disabled by
@@ -2520,44 +2413,35 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
             candidate.is_dir().then_some(candidate)
         });
 
-    let mut all_extra_roots: Vec<PathBuf> = extra_writable_roots.to_vec();
-    let mut cow_build_cache: Option<PathBuf> = None;
-    let (cow_workspace, confined_target): (Option<PathBuf>, Option<(PathBuf, bool, bool)>) =
-        match &spec.write_boundary {
-            WriteBoundary::Unrestricted => (None, None),
-            WriteBoundary::ConfinedRoot {
-                writable_root,
-                allow_network,
-                allow_children,
-            } => (
-                None,
-                Some((writable_root.clone(), *allow_network, *allow_children)),
-            ),
-            WriteBoundary::CowSnapshot {
-                workspace_root,
-                allow_network,
-                allow_children,
-            } => {
-                let mut store = LayerStore::open(home)?;
-                let branch = format!("task/{task_id}");
-                let overlay = store.provision_workspace(task_id, workspace_root, Some(&branch))?;
-                all_extra_roots.push(overlay.build_cache_dir.clone());
-                cow_build_cache = Some(overlay.build_cache_dir);
-                (
-                    Some(overlay.work_dir),
-                    Some((overlay.overlay_root, *allow_network, *allow_children)),
-                )
-            }
-        };
-
+    let slot = if let WriteBoundary::OverlaySlot { workspace_root } = &spec.write_boundary {
+        Some(Box::new(LayerStore::open(home)?.acquire_overlay_slot(
+            &workspace_key_for(workspace_root),
+            workspace_root,
+            0,
+        )?))
+    } else {
+        None
+    };
     let mut command = Command::new(&spec.program);
     hide_console_window(&mut command);
     command.args(&spec.args);
 
-    if let Some(cwd) = &spec.cwd {
+    if let Some(lease) = slot.as_ref() {
+        let mut dir = lease.work_dir().to_owned();
+        if let Some(cwd) = &spec.cwd {
+            let real = canonicalize_clean(&lease.source_root().join(cwd))?;
+            dir.push(
+                real.strip_prefix(lease.source_root())
+                    .map_err(|_| HostError::InvalidInput("cwd escapes workspace_root".into()))?,
+            );
+            dir = canonicalize_clean(&dir)?;
+            if !dir.starts_with(lease.work_dir()) {
+                return Err(HostError::InvalidInput("cwd escapes slot".into()));
+            }
+        }
+        command.current_dir(dir);
+    } else if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
-    } else if let Some(cow) = &cow_workspace {
-        command.current_dir(cow);
     }
 
     let caller_path_override = caller_env.and_then(|vars| {
@@ -2566,48 +2450,22 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
             .map(|(_, v)| v.as_str())
     });
 
-    let (scrub_env, mut domain_env) = match &spec.env_policy {
-        EnvPolicy::Inherit => {
-            // Preserve the caller's full real user environment (including any
-            // variables forwarded across IPC from the submitting client).
-            if let Some(vars) = caller_env {
-                for (k, v) in vars {
-                    command.env(k, v);
-                }
-            }
-            let mut env_overrides = BTreeMap::new();
-            if let Some(cache_dir) = &cow_build_cache {
-                let val = cache_dir.to_string_lossy().into_owned();
-                command.env("CARGO_TARGET_DIR", &val);
-                env_overrides.insert("CARGO_TARGET_DIR".to_owned(), val);
-            }
-            (false, env_overrides)
+    let scrub_env = matches!(spec.env_policy, EnvPolicy::ExplicitOnly(_));
+    if scrub_env {
+        command.env_clear();
+    } else if let Some(vars) = caller_env {
+        for (k, v) in vars {
+            command.env(k, v);
         }
-        EnvPolicy::InheritWithOverrides(overrides) => {
-            if let Some(vars) = caller_env {
-                for (k, v) in vars {
-                    command.env(k, v);
-                }
-            }
-            let mut merged = overrides.clone();
-            if let Some(cache_dir) = &cow_build_cache {
-                merged
-                    .entry("CARGO_TARGET_DIR".to_owned())
-                    .or_insert_with(|| cache_dir.to_string_lossy().into_owned());
-            }
-            for (k, v) in &merged {
-                command.env(k, v);
-            }
-            (false, merged)
-        }
-        EnvPolicy::ExplicitOnly(vars) => {
-            command.env_clear();
-            for (k, v) in vars {
-                command.env(k, v);
-            }
-            (true, vars.clone())
-        }
+    }
+    let mut domain_env = match &spec.env_policy {
+        EnvPolicy::Inherit => BTreeMap::new(),
+        EnvPolicy::InheritWithOverrides(vars) | EnvPolicy::ExplicitOnly(vars) => vars.clone(),
     };
+    if let Some(lease) = slot.as_ref() {
+        domain_env.extend(lease.build_env_overrides(false));
+    }
+    command.envs(&domain_env);
 
     if let Some(shim_dir) = &active_shim_dir {
         let base_path_os = domain_env
@@ -2641,16 +2499,17 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
         })
         .unwrap_or(ResourceLimits::NONE);
 
-    if let Some((writable_root, allow_network, allow_children)) = confined_target {
+    if let WriteBoundary::ConfinedRoot {
+        writable_root,
+        allow_network,
+        allow_children,
+    } = &spec.write_boundary
+    {
         let adapter =
             orditela_sandbox::platform().map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        let mut domain = Domain::writable(&writable_root, domain_env)
+        let domain = Domain::writable(writable_root, domain_env)
             .map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        for extra in &all_extra_roots {
-            domain = domain
-                .with_extra_writable_root(extra)
-                .map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        }
+
         let isolation = Isolation {
             fs_scoped: true,
             net_deny: !allow_network,
@@ -2660,43 +2519,18 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
         };
         let confined = orditela_sandbox::place(&adapter, isolation, &domain, &command)
             .map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        Ok(SpawnedProcess::Confined {
-            confined,
-            cow_workspace,
-        })
+        Ok(SpawnedProcess::Confined { confined })
     } else if resources.requires_enforcement() {
-        let adapter =
-            orditela_sandbox::platform().map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        let isolation = Isolation {
-            fs_scoped: false,
-            net_deny: false,
-            no_children: false,
-            scrub_env,
-            resources,
-        };
-        let domain = if domain_env.is_empty() {
-            Domain::read_only()
-        } else {
-            // Memory-governed unconfined execution still applies explicit env overrides
-            // via `command.get_envs()`.
-            Domain::read_only()
-        };
-        let confined = orditela_sandbox::place(&adapter, isolation, &domain, &command)
-            .map_err(|e| HostError::SandboxRefused(e.to_string()))?;
-        Ok(SpawnedProcess::Confined {
-            confined,
-            cow_workspace,
-        })
+        Err(HostError::InvalidInput(
+            "OS memory limits require explicit confined_root".into(),
+        ))
     } else {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child = command.spawn()?;
-        Ok(SpawnedProcess::Direct {
-            child,
-            cow_workspace,
-        })
+        Ok(SpawnedProcess::Direct { child, slot })
     }
 }
 

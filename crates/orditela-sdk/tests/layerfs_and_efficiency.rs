@@ -1,6 +1,5 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::collections::BTreeSet;
 use std::fs;
 #[cfg(feature = "terminal-ipc")]
 use std::path::PathBuf;
@@ -19,7 +18,7 @@ use orditela_sdk::host::{LocalKernel, rights};
 use orditela_sdk::host::{SupervisionEventKind, TaskSpec, TaskState};
 #[cfg(feature = "terminal-ipc")]
 use orditela_sdk::ipc::{LocalShimClient, LocalShimServer};
-use orditela_sdk::layerfs::{GcPolicy, LayerStore};
+use orditela_sdk::layerfs::*;
 
 #[cfg(feature = "terminal-ipc")]
 fn find_shim_binary() -> Option<PathBuf> {
@@ -128,142 +127,11 @@ fn unlinking_home_causes_shim_to_self_exit_within_two_seconds() {
 }
 
 #[test]
-fn layerfs_cow_excludes_heavy_dirs_dedups_commits_branches_rewinds_caches_and_gcs() {
+fn evolution_reuses_cache_without_touching_live_workspace() {
     let home = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
-
-    // Populate source files + heavy build/cache directories that must be excluded.
-    fs::create_dir_all(src.path().join("src")).unwrap();
-    fs::create_dir_all(src.path().join("target/debug")).unwrap();
-    fs::create_dir_all(src.path().join("node_modules/left-pad")).unwrap();
-    fs::create_dir_all(src.path().join(".dart_tool")).unwrap();
-    fs::create_dir_all(src.path().join("build")).unwrap();
-    fs::create_dir_all(src.path().join(".cache")).unwrap();
-
-    fs::write(
-        src.path().join("Cargo.toml"),
-        "[package]\nname = \"demo\"\n",
-    )
-    .unwrap();
-    fs::write(
-        src.path().join("src/main.rs"),
-        "fn main() { println!(\"v1\"); }\n",
-    )
-    .unwrap();
-    fs::write(
-        src.path().join("target/debug/huge.bin"),
-        vec![7u8; 256 * 1024],
-    )
-    .unwrap();
-    fs::write(
-        src.path().join("node_modules/left-pad/index.js"),
-        "module.exports = 1;\n",
-    )
-    .unwrap();
-    fs::write(src.path().join(".dart_tool/package_config.json"), "{}\n").unwrap();
-    fs::write(src.path().join("build/artifact.o"), b"obj").unwrap();
-    fs::write(src.path().join(".cache/tmp.bin"), b"cache").unwrap();
-
-    let mut store = LayerStore::open(home.path()).unwrap();
-    let ws1 = store
-        .provision_workspace("ws-1", src.path(), Some("main"))
-        .unwrap();
-
-    // 1. Excluded build/cache dirs must NOT be cloned into the ephemeral workspace.
-    assert!(!ws1.work_dir.join("target").exists());
-    assert!(!ws1.work_dir.join("node_modules").exists());
-    assert!(!ws1.work_dir.join(".dart_tool").exists());
-    assert!(!ws1.work_dir.join("build").exists());
-    assert!(!ws1.work_dir.join(".cache").exists());
-    assert_eq!(
-        fs::read_to_string(ws1.work_dir.join("src/main.rs")).unwrap(),
-        "fn main() { println!(\"v1\"); }\n"
-    );
-
-    // 2. Shared warm build cache is keyed consistently across workspaces for the same repo.
-    let ws2 = store
-        .provision_workspace("ws-2", src.path(), Some("secondary"))
-        .unwrap();
-    assert_eq!(ws1.build_cache_dir, ws2.build_cache_dir);
-    assert!(
-        ws1.build_cache_dir
-            .starts_with(home.path().canonicalize().unwrap().join("build-cache"))
-    );
-
-    // 3. Deduplicated checkpoint commit stores ONLY changed files in CAS.
-    let base_objects = store.cas_object_count().unwrap();
-    assert_eq!(
-        base_objects, 2,
-        "only Cargo.toml and src/main.rs belong in CAS"
-    );
-
-    fs::write(
-        ws1.work_dir.join("src/main.rs"),
-        "fn main() { println!(\"v2\"); }\n",
-    )
-    .unwrap();
-    let commit2 = store.commit_checkpoint("ws-1", "bump to v2").unwrap();
-    assert_eq!(
-        commit2.parent_id.as_deref(),
-        Some(ws1.base_commit_id.as_str())
-    );
-    assert_eq!(
-        store.cas_object_count().unwrap(),
-        base_objects + 1,
-        "unchanged Cargo.toml must be deduplicated, adding only 1 new CAS blob"
-    );
-
-    // 4. Branching from commit2 materializes a fresh workspace with v2.
-    let branched = store
-        .branch_workspace("ws-feature", "feature-x", &commit2.commit_id)
-        .unwrap();
-    assert_eq!(
-        store.branch_head("feature-x").unwrap().as_deref(),
-        Some(commit2.commit_id.as_str())
-    );
-    assert_eq!(
-        fs::read_to_string(branched.work_dir.join("src/main.rs")).unwrap(),
-        "fn main() { println!(\"v2\"); }\n"
-    );
-
-    // 5. Rewind ws-1 back to base commit removes stray files and restores v1 byte-for-byte.
-    fs::write(ws1.work_dir.join("stray.txt"), "remove-me\n").unwrap();
-    fs::write(
-        ws1.work_dir.join("src/main.rs"),
-        "fn main() { println!(\"v3\"); }\n",
-    )
-    .unwrap();
-    store.rewind_workspace("ws-1", &ws1.base_commit_id).unwrap();
-    assert!(!ws1.work_dir.join("stray.txt").exists());
-    assert_eq!(
-        fs::read_to_string(ws1.work_dir.join("src/main.rs")).unwrap(),
-        "fn main() { println!(\"v1\"); }\n"
-    );
-
-    // 6. Auto-GC removes ephemeral overlay dirs while retaining deduplicated CAS history.
-    store
-        .finish_workspace("ws-1", true, GcPolicy::immediate())
-        .unwrap();
-    store
-        .finish_workspace("ws-2", true, GcPolicy::immediate())
-        .unwrap();
-    store
-        .finish_workspace("ws-feature", true, GcPolicy::immediate())
-        .unwrap();
-    assert!(!ws1.overlay_root.exists());
-    assert!(!ws2.overlay_root.exists());
-    assert!(!branched.overlay_root.exists());
-    assert_eq!(store.cas_object_count().unwrap(), 3);
-
-    // 7. Boot sweep removes stale orphan `cow/*` directories.
-    let stale_dir = home.path().join("cow").join("orphan-stale-99");
-    fs::create_dir_all(&stale_dir).unwrap();
-    fs::write(stale_dir.join("junk.txt"), "stale").unwrap();
-    let swept = store.sweep_stale_workspaces(&BTreeSet::new()).unwrap();
-    assert!(swept >= 1);
-    assert!(!stale_dir.exists());
-
-    // 8. Evolution pipeline shares warm CARGO_TARGET_DIR across runs and GCs `cow/<evo_id>`.
+    fs::create_dir(src.path().join("target")).unwrap();
+    fs::create_dir(src.path().join("node_modules")).unwrap();
     let mut kernel = LocalKernel::open(home.path()).unwrap();
     let cap = kernel.mint_root_cap(rights::ALL, None);
     let gate_script = "test ! -d target && test ! -d node_modules && test -n \"$CARGO_TARGET_DIR\" && echo warm > \"$CARGO_TARGET_DIR/warm.marker\"";
@@ -278,16 +146,9 @@ fn layerfs_cow_excludes_heavy_dirs_dedups_commits_branches_rewinds_caches_and_gc
         )],
     );
     req1.evolution_id = Some("evo-cache-run-1".to_owned());
-    req1.isolation = EvolutionIsolation::CowSnapshot {
-        allow_network: false,
-        allow_children: true,
-    };
+    assert_eq!(req1.isolation, EvolutionIsolation::OverlaySlot);
     let r1 = kernel.evaluate_evolution(&cap, req1).unwrap();
     assert!(r1.gates[0].passed, "{:?}", r1.gates[0]);
-    assert!(
-        !home.path().join("cow").join("evo-cache-run-1").exists(),
-        "evolution CoW overlay must be GC'd on exit"
-    );
 
     let mut req2 = EvolutionRequest::new(
         src.path(),
@@ -303,17 +164,26 @@ fn layerfs_cow_excludes_heavy_dirs_dedups_commits_branches_rewinds_caches_and_gc
         )],
     );
     req2.evolution_id = Some("evo-cache-run-2".to_owned());
-    req2.isolation = EvolutionIsolation::CowSnapshot {
-        allow_network: false,
-        allow_children: true,
-    };
+
     let r2 = kernel.evaluate_evolution(&cap, req2).unwrap();
     assert!(
         r2.gates[0].passed,
         "second evolution run must observe the shared warm build cache: {:?}",
         r2.gates[0]
     );
-    assert!(!home.path().join("cow").join("evo-cache-run-2").exists());
+    assert_eq!(r1.isolated_workspace, r2.isolated_workspace);
+    let mut check = EvolutionRequest::new(
+        src.path(),
+        "nightly",
+        vec![GateCommandSpec::new(
+            "read",
+            GateKind::Test,
+            "/bin/sh",
+            ["-c", "test -d target && test -n \"$HOME\""],
+        )],
+    );
+    check.isolation = EvolutionIsolation::InPlace;
+    assert!(kernel.evaluate_evolution(&cap, check).unwrap().gates[0].passed);
 }
 
 #[cfg(target_os = "macos")]
@@ -511,4 +381,374 @@ fn one_megabyte_stdout_stream_uses_batched_compact_log_under_thirty_writes() {
     }
 
     server.shutdown();
+}
+
+#[test]
+fn shared_blake3_pool_schema_reset_and_directory_reuse() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let blobs = tempfile::tempdir().unwrap();
+    let bytes = vec![17; STREAM_CHUNK_BYTES * 3 + 5];
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    let path = blobs.path().join(&digest[..2]).join(&digest);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::create_dir_all(home.path().join("layers")).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("layers/index.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE commit_entries(id TEXT); CREATE TABLE workspaces(id TEXT); PRAGMA user_version=1;").unwrap();
+    let mut store = LayerStore::open_with_cas_root(home.path(), blobs.path()).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(store.read_blob(&digest).unwrap(), bytes);
+    assert_eq!(store.cas_blob_path(&digest), path.canonicalize().unwrap());
+    for dir in ["a/sub", "b/sub"] {
+        let p = src.path().join(dir);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("f"), &bytes).unwrap();
+    }
+    let commit = store.ingest_base(src.path(), "first").unwrap();
+    assert_eq!(
+        store.get_commit(&commit.commit_id).unwrap(),
+        Some(commit.clone())
+    );
+    assert_eq!(commit.file_count, 2);
+    assert_eq!(store.cas_object_count().unwrap(), 1);
+    let root = &commit.root_tree_hash;
+    let trees = store.load_tree(root).unwrap();
+    assert_eq!(trees[0].hash, trees[1].hash);
+    let count = || db.query_row("SELECT COUNT(*) FROM trees", [], |r| r.get::<_, i64>(0));
+    assert_eq!(count().unwrap(), 3);
+    let f = src.path().join("a/sub/f");
+    fs::File::open(&f)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(99))
+        .unwrap();
+    assert_eq!(
+        store.ingest_tree_with_base(src.path(), Some(root)).unwrap(),
+        *root
+    );
+    let slot = store
+        .acquire_overlay_slot("timestamps", src.path(), 0)
+        .unwrap();
+    for name in ["a/sub/f", "b/sub/f"] {
+        assert_eq!(
+            src.path()
+                .join(name)
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap(),
+            slot.work_dir()
+                .join(name)
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
+    }
+    drop(slot);
+    fs::write(&f, b"changed").unwrap();
+    let new = store.ingest_tree_with_base(src.path(), Some(root)).unwrap();
+    assert_eq!(count().unwrap(), 6);
+    assert_eq!(
+        store.flatten_tree_entries(&new).unwrap()["b/sub/f"].hash,
+        digest
+    );
+    assert_eq!(store.cas_object_count().unwrap(), 2);
+    assert_eq!(
+        store
+            .gc_cas_generational(Duration::ZERO, 0)
+            .unwrap()
+            .removed_blobs,
+        1
+    );
+    assert!(store.has_blob(&digest));
+}
+
+#[test]
+fn slots_hold_exclusive_locks_restore_timestamps_and_reuse_paths() {
+    use std::os::unix::fs::MetadataExt;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let mut db = LayerStore::open(home.path()).unwrap();
+    let mut peer = LayerStore::open(home.path()).unwrap();
+    let key = workspace_key_for(src.path());
+    let orig = src.path().join("lib.rs");
+    fs::write(&orig, "original").unwrap();
+    fs::File::open(&orig)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::new(1750000000, 123456789))
+        .unwrap();
+    fs::create_dir_all(src.path().join(".git/objects")).unwrap();
+    fs::write(src.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mut first = db.acquire_overlay_slot(&key, src.path(), 0).unwrap();
+    let dir = first.work_dir().to_owned();
+    let file = dir.join("lib.rs");
+    assert!(dir.ends_with("slot-0/workspace"));
+    assert_eq!(
+        fs::metadata(&orig).unwrap().modified().unwrap(),
+        fs::metadata(&file).unwrap().modified().unwrap()
+    );
+    assert!(dir.join(".git/objects/info/alternates").exists());
+    let ino = dir.metadata().unwrap().ino();
+    let original_inode = file.metadata().unwrap().ino();
+    let base = first.base_tree_hash().to_owned();
+    let second = peer.acquire_overlay_slot(&key, src.path(), 0).unwrap();
+    assert_eq!(second.slot_index(), 1);
+    assert_ne!(first.build_cache_dir(), second.build_cache_dir());
+    assert!(matches!(
+        db.acquire_overlay_slot(&key, src.path(), 0),
+        Err(orditela_sdk::host::HostError::Conflict(_))
+    ));
+    fs::write(dir.join("untracked"), "scratch").unwrap();
+    let stats = db.sync_slot_to_tree(&mut first, &base).unwrap();
+    assert_eq!((stats.deleted, stats.unchanged), (1, 1));
+    assert_eq!(file.metadata().unwrap().ino(), original_inode);
+    fs::write(&file, "dirty").unwrap();
+    let stats = db.sync_slot_to_tree(&mut first, &base).unwrap();
+    assert_eq!(stats.modified, 1);
+    assert_eq!(
+        file.metadata().unwrap().modified().unwrap(),
+        orig.metadata().unwrap().modified().unwrap()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    let env = first.build_env_overrides(false);
+    assert_eq!(env["TMPDIR"], env["TMP"]);
+    assert_eq!(env["CARGO_PROFILE_TEST_DEBUG"], "line-tables-only");
+    assert!(!env.contains_key("RUSTC_WRAPPER"));
+    assert_eq!(
+        first
+            .build_env_overrides(true)
+            .contains_key("RUSTC_WRAPPER"),
+        detect_sccache_binary().is_some()
+    );
+    db.release_overlay_slot(first).unwrap();
+    let sql = rusqlite::Connection::open(home.path().join("layers/index.sqlite")).unwrap();
+    sql.execute(
+        "UPDATE overlay_slots SET state='leased',owner_pid=1 WHERE slot_index=0",
+        [],
+    )
+    .unwrap();
+    let again = peer.acquire_overlay_slot(&key, src.path(), 0).unwrap();
+    assert_eq!(again.work_dir(), dir);
+    assert_eq!(again.work_dir().metadata().unwrap().ino(), ino);
+}
+
+#[test]
+fn dependencies_respect_declared_writes_and_locked_caches_survive() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    for dep in ["node_modules", ".dart_tool"] {
+        fs::create_dir(src.path().join(dep)).unwrap();
+        fs::write(src.path().join(dep).join("keep"), "data").unwrap();
+    }
+    let mut db = LayerStore::open(home.path()).unwrap();
+    let slot = db.acquire_overlay_slot("app", src.path(), 0).unwrap();
+    assert_eq!(slot.link_readonly_host_dependencies(&[]).unwrap().len(), 2);
+    assert_eq!(
+        slot.link_readonly_host_dependencies(&["./package.json".into()])
+            .unwrap(),
+        [".dart_tool"]
+    );
+    assert_eq!(
+        slot.link_readonly_host_dependencies(&["pubspec.lock".into()])
+            .unwrap(),
+        ["node_modules"]
+    );
+    assert!(
+        slot.link_readonly_host_dependencies(&[".".into()])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(src.path().join("node_modules/keep")).unwrap(),
+        "data"
+    );
+    let target = slot.build_cache_dir().join("debug");
+    fs::create_dir_all(target.join("deps")).unwrap();
+    let artifact = target.join("deps/libtest-123456789abcdef0.rlib");
+    fs::write(&artifact, [1; 4096]).unwrap();
+    let lock = fs::File::create(target.join(".cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(DEFAULT_BUILD_CACHE_BUDGET_BYTES, 6 * 1024 * 1024 * 1024);
+    assert_eq!(db.sweep_build_cache(0).unwrap().skipped_locked, 1);
+    assert!(artifact.exists());
+    lock.unlock().unwrap();
+    assert_eq!(
+        db.sweep_build_cache(DEFAULT_BUILD_CACHE_BUDGET_BYTES)
+            .unwrap()
+            .removed_artifacts,
+        0
+    );
+    assert_eq!(db.sweep_build_cache(0).unwrap().removed_artifacts, 1);
+    assert!(!artifact.exists());
+}
+
+#[test]
+fn failed_verification_records_receipt_then_undo_preserves_later_turns() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let mut db = LayerStore::open(home.path()).unwrap();
+    let root = src.path();
+    let key = workspace_key_for(root);
+    let file = root.join("x");
+    fs::write(&file, "a\nb\nc\nd\ne\n").unwrap();
+    let mut slot = db.acquire_overlay_slot(&key, root, 0).unwrap();
+    fs::write(slot.work_dir().join("x"), "turn5\nb\nc\nd\ne\n").unwrap();
+    let live = "a\nb\nc\nlive\ne\n";
+    fs::write(&file, live).unwrap();
+    let merged = "turn5\nb\nc\nlive\ne\n";
+    let rejected = db
+        .promote_slot_to_live(
+            &mut slot,
+            root,
+            "5",
+            Some(|p: &std::path::Path| {
+                assert_eq!(fs::read_to_string(p.join("x")).unwrap(), merged);
+                Err("gate rejected".to_owned())
+            }),
+        )
+        .unwrap();
+    let SlotPromotionOutcome::Conflict {
+        receipt_hash,
+        receipt,
+    } = rejected
+    else {
+        panic!("expected failed verification")
+    };
+    assert_eq!(receipt.verify_failure.as_deref(), Some("gate rejected"));
+    assert_eq!(
+        serde_json::from_slice::<ConflictReceipt>(&db.read_blob(&receipt_hash).unwrap()).unwrap(),
+        receipt
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), live);
+    assert!(db.list_operations(&key).unwrap().is_empty());
+    let mut verified = false;
+    let SlotPromotionOutcome::Applied { op_id, .. } = db
+        .promote_slot_to_live(
+            &mut slot,
+            root,
+            "5",
+            Some(|dir: &std::path::Path| {
+                verified = true;
+                assert_eq!(fs::read_to_string(dir.join("x")).unwrap(), merged);
+                Ok(())
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("clean promotion failed")
+    };
+    assert!(verified);
+    assert_eq!(fs::read_to_string(&file).unwrap(), merged);
+    let before = db.ingest_tree(root).unwrap();
+    fs::write(&file, "turn5\nb\nc\nturn6\ne\n").unwrap();
+    let six = db.ingest_tree(root).unwrap();
+    db.record_operation(&key, "6", &before, &six).unwrap();
+    fs::write(root.join("later"), "turn7").unwrap();
+    let seven = db.ingest_tree(root).unwrap();
+    db.record_operation(&key, "7", &six, &seven).unwrap();
+    assert!(matches!(
+        db.undo_operation(root, &op_id).unwrap(),
+        UndoOutcome::Applied { .. }
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a\nb\nc\nturn6\ne\n");
+    assert_eq!(fs::read_to_string(root.join("later")).unwrap(), "turn7");
+    assert!(
+        db.get_operation(&op_id)
+            .unwrap()
+            .unwrap()
+            .undone_at_ms
+            .is_some()
+    );
+    assert!(db.undo_operation(root, &op_id).is_err());
+}
+
+#[test]
+fn conflicting_turns_and_binary_edits_leave_live_files_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut db = LayerStore::open(home.path()).unwrap();
+    let path = root.path().join("x");
+    fs::write(&path, "a\nb\nc\n").unwrap();
+    let mut slot = db.acquire_overlay_slot("key", root.path(), 0).unwrap();
+    fs::write(slot.work_dir().join("x"), "slot\nb\nc\n").unwrap();
+    fs::write(&path, "a\nb\nlive\n").unwrap();
+    let SlotPromotionOutcome::Conflict {
+        receipt_hash,
+        receipt,
+    } = db
+        .promote_slot_to_live(
+            &mut slot,
+            root.path(),
+            "test",
+            None::<fn(&std::path::Path) -> Result<(), String>>,
+        )
+        .unwrap()
+    else {
+        panic!("insufficient context")
+    };
+    assert!(db.has_blob(&receipt_hash));
+    assert_eq!(receipt.conflicts[0].kind, ConflictKind::OverlappingHunks);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\nlive\n");
+    let key = workspace_key_for(root.path());
+    let op = db
+        .record_operation(&key, "5", &receipt.base_tree, &receipt.candidate_tree)
+        .unwrap();
+    fs::write(&path, "other\nb\nc\n").unwrap();
+    let UndoOutcome::Conflict { receipt_hash, .. } =
+        db.undo_operation(root.path(), &op.op_id).unwrap()
+    else {
+        panic!("overlapping undo")
+    };
+    assert!(db.has_blob(&receipt_hash));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "other\nb\nc\n");
+    fs::write(&path, [0, 1]).unwrap();
+    let binary = db.ingest_tree(root.path()).unwrap();
+    assert_eq!(
+        db.merge_trees_three_way(&receipt.base_tree, &binary, &receipt.candidate_tree)
+            .unwrap()
+            .conflicts[0]
+            .kind,
+        ConflictKind::Binary
+    );
+}
+
+#[test]
+fn gc_marks_nested_leases_active_slots_and_branches() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let mut db = LayerStore::open(home.path()).unwrap();
+    fs::create_dir(src.path().join("sub")).unwrap();
+    let p = src.path().join("sub/f");
+    fs::write(&p, "leased").unwrap();
+    let tree = db.ingest_tree(src.path()).unwrap();
+    let lease = db.acquire_cas_lease(&tree).unwrap();
+    fs::write(&p, "branch").unwrap();
+    let branch = db.ingest_base(src.path(), "branch").unwrap();
+    db.set_branch_head("main", &branch.commit_id).unwrap();
+    fs::write(&p, "slot").unwrap();
+    let slot = db.acquire_overlay_slot("repo", src.path(), 0).unwrap();
+    let loose = db.store_bytes(b"loose").unwrap();
+    assert_eq!(
+        db.gc_cas_generational(DEFAULT_CAS_KEEP_WINDOW, DEFAULT_CAS_MAX_BYTES)
+            .unwrap()
+            .removed_blobs,
+        0
+    );
+    let stats = db.gc_cas_generational(DEFAULT_CAS_KEEP_WINDOW, 0).unwrap();
+    assert_eq!(stats.protected_blobs, 3);
+    assert!(!db.has_blob(&loose));
+    db.release_cas_lease(lease).unwrap();
+    drop(slot);
+    assert_eq!(
+        db.gc_cas_generational(Duration::ZERO, u64::MAX)
+            .unwrap()
+            .removed_blobs,
+        2
+    );
+    assert!(db.has_blob(&hash_bytes_blake3(b"branch")));
 }

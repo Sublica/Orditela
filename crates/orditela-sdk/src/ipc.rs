@@ -13,7 +13,7 @@
 //!   active runs;
 //! - gracefully drain on explicit request or idle timeout.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -47,7 +47,6 @@ use crate::host::{
     SupervisionEventKind, TaskSnapshot, TaskSpec, TaskState, WakeConditionWire, YieldReasonWire,
     decode_task_spec_value, ensure_private_dir, now_unix_ms, spawn_supervised_process,
 };
-use crate::layerfs::{GcPolicy, LayerStore};
 use crate::policy::named_graph_preset_json;
 
 /// Environment variable selecting the Orditela local runtime home directory.
@@ -461,15 +460,6 @@ fn bind_server(home_input: &Path, idle_timeout: Duration) -> Result<BoundServer,
 
     let mut kernel = LocalKernel::open(&home)?;
     let generation = kernel.bump_generation()?;
-
-    // Sweep stale ephemeral `cow/*` overlays left behind by any prior crash.
-    if let Ok(mut layer_store) = LayerStore::open(&home)
-        && layer_store
-            .sweep_stale_workspaces(&BTreeSet::new())
-            .is_err()
-    {
-        eprintln!("orditela: sweep_stale_workspaces failed");
-    }
 
     let sock_path = home.join(SOCKET_NAME);
     if sock_path.exists()
@@ -1406,8 +1396,8 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
         return Ok(json!({ "task": snap }));
     }
 
-    let mut spawned = spawn_supervised_process(&state.home, &task_id, &spec, caller_env.as_deref())
-        .map_err(|err| {
+    let mut spawned =
+        spawn_supervised_process(&state.home, &spec, caller_env.as_deref()).map_err(|err| {
             let mut kernel = state
                 .kernel
                 .lock()
@@ -1439,7 +1429,7 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
         })?;
 
     let pid = spawned.pid();
-    let cow_ws = spawned.cow_workspace().map(Path::to_path_buf);
+    let slot_ws = spawned.slot_workspace().map(Path::to_path_buf);
     let cancel_flag = Arc::new(AtomicBool::new(false));
     state
         .active_runs
@@ -1463,7 +1453,7 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
                 TaskState::Running,
                 Some(pid),
                 None,
-                cow_ws.as_deref(),
+                slot_ws.as_deref(),
             )
             .map_err(|e| (-32000, e.to_string()))?;
         let ev = kernel
@@ -1479,9 +1469,6 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
     let stderr_pipe = spawned.take_stderr();
     let bg_state = state.clone();
     let bg_task_id = task_id.clone();
-    let has_cow = cow_ws.is_some();
-    let retain_cow = spec.metadata.get("orditela.cow.retain").map(String::as_str) == Some("true");
-
     thread::spawn(move || {
         let out_thread = stdout_pipe
             .map(|pipe| spawn_pipe_pump(pipe, bg_state.clone(), bg_task_id.clone(), false));
@@ -1521,20 +1508,7 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
             TaskState::Failed
         };
 
-        if has_cow
-            && !retain_cow
-            && let Ok(mut store) = LayerStore::open(&bg_state.home)
-            && store
-                .finish_workspace(
-                    &bg_task_id,
-                    final_state == TaskState::Completed,
-                    GcPolicy::default(),
-                )
-                .is_err()
-        {
-            eprintln!("orditela: finish_workspace failed");
-        }
-
+        drop(spawned);
         {
             let mut kernel = bg_state
                 .kernel

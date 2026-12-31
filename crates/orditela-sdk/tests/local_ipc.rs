@@ -363,6 +363,29 @@ fn policy_presets_native_graph_and_strict_task_spec_decoder() {
         }
     );
 
+    let decode = |boundary: serde_json::Value| {
+        decode_task_spec_value(json!({"domain":"build","program":"cargo","writeBoundary":boundary}))
+    };
+    assert_eq!(
+        decode(json!({"mode":"overlay_slot","workspaceRoot":"/repo"}))
+            .unwrap()
+            .write_boundary,
+        WriteBoundary::OverlaySlot {
+            workspace_root: "/repo".into()
+        }
+    );
+    assert_eq!(
+        decode(json!({"mode":"unrestricted"}))
+            .unwrap()
+            .write_boundary,
+        WriteBoundary::Unrestricted
+    );
+    assert!(
+        decode(json!({"mode":"overlay_slot","workspaceRoot":"/repo","allowNetwork":false}))
+            .is_err()
+    );
+    assert!(decode(json!({"mode":"overlay_slot"})).is_err());
+
     // Misspelled security keys MUST be rejected, never downgraded to Unrestricted.
     assert!(
         decode_task_spec_value(json!({
