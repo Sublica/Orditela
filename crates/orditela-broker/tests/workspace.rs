@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! MVCC workspace: two participants race on immutable CoW snapshots and
 //! the broker's CAS commit point decides — the loser conflicts with no
 //! dirty write and no lost update, then re-snapshots the live head and
@@ -139,4 +140,23 @@ fn concurrent_snapshots_commit_without_dirty_write_or_lost_update() {
         Some("alice-1+blair-2")
     );
     assert_eq!(ws.head("doc").unwrap(), 2);
+}
+
+#[test]
+fn broken_promotion_restores_live_root_and_impossible_head_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let mut ws = Workspace::open(&root, MemCas::new()).unwrap();
+    write(&root, "doc", "old");
+    let snap = ws.snapshot("doc").unwrap();
+    std::fs::remove_dir_all(snap.dir()).unwrap();
+    assert!(ws.publish(snap, "doc", 0, "new".into()).is_err());
+    assert_eq!(std::fs::read_to_string(root.join("doc")).unwrap(), "old");
+
+    let mut invalid = MemCas::new();
+    invalid
+        .revisions
+        .insert(("doc".to_owned(), -1), String::new());
+    let mut ws = Workspace::open(&root, invalid).unwrap();
+    assert!(matches!(ws.head("doc"), Err(orditela_broker::Fault::Io(_))));
 }

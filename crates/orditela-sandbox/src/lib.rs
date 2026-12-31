@@ -447,7 +447,11 @@ impl Seatbelt {
     fn probe_guard(&self) -> Result<(), Refusal> {
         let guard = self.guard.as_ref().ok_or(Refusal::Unavailable)?;
         let stamp = file_stamp(guard).ok_or(Refusal::Unavailable)?;
-        if let Some(&cached) = guard_probe_cache().lock().unwrap().get(&stamp) {
+        if let Some(&cached) = guard_probe_cache()
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?
+            .get(&stamp)
+        {
             return if cached {
                 Ok(())
             } else {
@@ -477,7 +481,9 @@ impl Seatbelt {
             Some(true)
         })()
         .unwrap_or(false);
-        let mut cache = guard_probe_cache().lock().unwrap();
+        let mut cache = guard_probe_cache()
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?;
         if cache.len() >= 32 {
             cache.clear();
         }
@@ -518,7 +524,11 @@ impl Adapter for Seatbelt {
             has_writable_root: domain.writable_root().is_some(),
             has_extra_writable_roots: !domain.extra_writable_roots().is_empty(),
         };
-        if let Some(&cached) = seatbelt_probe_cache().lock().unwrap().get(&cache_key) {
+        if let Some(&cached) = seatbelt_probe_cache()
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?
+            .get(&cache_key)
+        {
             return if cached {
                 Ok(())
             } else {
@@ -534,7 +544,9 @@ impl Adapter for Seatbelt {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|exit| exit.success());
-        let mut cache = seatbelt_probe_cache().lock().unwrap();
+        let mut cache = seatbelt_probe_cache()
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?;
         if cache.len() >= 64 {
             cache.clear();
         }
@@ -782,7 +794,9 @@ impl Confined {
     /// Terminate the confined child (and its resource-guarded process tree if
     /// present).
     pub fn kill(&mut self) -> std::io::Result<()> {
-        let _ = self.evict_process_tree();
+        if self.evict_process_tree().is_err() {
+            eprintln!("tree eviction unconfirmed");
+        }
         self.child.kill()
     }
 
@@ -864,8 +878,16 @@ pub enum MemoryEnforcementOutcome {
 
 impl Drop for Confined {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = self.finalize_tree();
+        if let Err(error) = self.child.kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            eprintln!("child termination failed: {}", error.kind());
+        }
+        if let Err(error) = self.child.wait() {
+            eprintln!("child reap failed: {}", error.kind());
+        }
+        if self.finalize_tree().is_err() {
+            eprintln!("tree finalization failed");
+        }
     }
 }

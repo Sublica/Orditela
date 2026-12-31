@@ -276,26 +276,41 @@ impl DaemonState {
     }
 
     fn notify_event(&self, seq: u64) {
-        let mut guard = self.event_cv_mu.lock().unwrap();
+        let mut guard = self
+            .event_cv_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = (*guard).max(seq).max(guard.saturating_add(1));
         *guard = next;
         self.event_cv.notify_all();
     }
 
     fn notify_watchdog(&self) {
-        let _guard = self.watchdog_mu.lock().unwrap();
+        let _guard = self
+            .watchdog_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.watchdog_cv.notify_all();
     }
 
     fn signal_shutdown_pipe(&self) {
-        if let Some(fd) = self.shutdown_tx.lock().unwrap().as_ref() {
-            let _ = rustix::io::write(fd, &[1u8]);
+        if let Some(fd) = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && rustix::io::write(fd, &[1u8]).is_err()
+        {
+            eprintln!("orditela: rustix::io::write failed");
         }
     }
 
     fn notify_all_waiters(&self) {
         {
-            let mut guard = self.event_cv_mu.lock().unwrap();
+            let mut guard = self
+                .event_cv_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = guard.saturating_add(1);
             self.event_cv.notify_all();
         }
@@ -306,7 +321,10 @@ impl DaemonState {
     }
 
     fn active_count(&self) -> usize {
-        self.active_runs.lock().unwrap().len()
+        self.active_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     fn info(&self) -> ShimInfo {
@@ -380,13 +398,21 @@ impl LocalShimServer {
         branch: &str,
         candidate_sha256: &str,
     ) -> Result<HumanApprovalToken, IpcError> {
-        let mut kernel = self.state.kernel.lock().unwrap();
+        let mut kernel = self
+            .state
+            .kernel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(kernel.issue_operator_release_approval(approver, branch, candidate_sha256)?)
     }
 
     /// Permanently revoke a previously issued human release-approval token.
     pub fn revoke_release_approval(&self, token_sha256: &str) -> Result<(), IpcError> {
-        let mut kernel = self.state.kernel.lock().unwrap();
+        let mut kernel = self
+            .state
+            .kernel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(kernel.revoke_release_approval(token_sha256)?)
     }
 
@@ -395,8 +421,10 @@ impl LocalShimServer {
         self.state.shutdown.store(true, Ordering::SeqCst);
         self.state.notify_all_waiters();
         self.state.signal_shutdown_pipe();
-        if let Some(handle) = self.listener_thread.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.listener_thread.take()
+            && handle.join().is_err()
+        {
+            eprintln!("worker thread panicked");
         }
     }
 }
@@ -435,16 +463,23 @@ fn bind_server(home_input: &Path, idle_timeout: Duration) -> Result<BoundServer,
     let generation = kernel.bump_generation()?;
 
     // Sweep stale ephemeral `cow/*` overlays left behind by any prior crash.
-    if let Ok(mut layer_store) = LayerStore::open(&home) {
-        let _ = layer_store.sweep_stale_workspaces(&BTreeSet::new());
+    if let Ok(mut layer_store) = LayerStore::open(&home)
+        && layer_store
+            .sweep_stale_workspaces(&BTreeSet::new())
+            .is_err()
+    {
+        eprintln!("orditela: sweep_stale_workspaces failed");
     }
 
     let sock_path = home.join(SOCKET_NAME);
-    if sock_path.exists() {
-        let _ = fs::remove_file(&sock_path);
+    if sock_path.exists()
+        && let Err(error) = fs::remove_file(&sock_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
     }
     let listener = UnixListener::bind(&sock_path)?;
-    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
     let bound_sock_identity = fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
     listener.set_nonblocking(true)?;
     let (shutdown_rx, shutdown_tx) =
@@ -460,7 +495,7 @@ fn bind_server(home_input: &Path, idle_timeout: Duration) -> Result<BoundServer,
     let meta_bytes =
         serde_json::to_vec_pretty(&meta).map_err(|e| IpcError::Protocol(e.to_string()))?;
     fs::write(&meta_tmp, meta_bytes)?;
-    let _ = fs::set_permissions(&meta_tmp, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&meta_tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&meta_tmp, home.join(META_NAME))?;
 
     let state = Arc::new(DaemonState {
@@ -506,7 +541,10 @@ fn run_accept_loop(bound: BoundServer) {
     let watchdog_handle = {
         let state = state.clone();
         thread::spawn(move || {
-            let mut guard = state.watchdog_mu.lock().unwrap();
+            let mut guard = state
+                .watchdog_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.shutdown.load(Ordering::SeqCst) {
                     break;
@@ -522,7 +560,10 @@ fn run_accept_loop(bound: BoundServer) {
                     break;
                 }
                 if active > 0 || in_flight > 0 || state.idle_timeout_ms == 0 {
-                    guard = state.watchdog_cv.wait(guard).unwrap();
+                    guard = state
+                        .watchdog_cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     continue;
                 }
                 let elapsed =
@@ -536,7 +577,10 @@ fn run_accept_loop(bound: BoundServer) {
                     break;
                 }
                 let remaining = Duration::from_millis(state.idle_timeout_ms - elapsed);
-                let (next_guard, _) = state.watchdog_cv.wait_timeout(guard, remaining).unwrap();
+                let (next_guard, _) = state
+                    .watchdog_cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = next_guard;
             }
         })
@@ -578,7 +622,9 @@ fn run_accept_loop(bound: BoundServer) {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
+                        if stream.set_nonblocking(false).is_err() {
+                            eprintln!("orditela: set_nonblocking failed");
+                        }
                         let state = state.clone();
                         thread::spawn(move || handle_connection(stream, state));
                     }
@@ -592,19 +638,27 @@ fn run_accept_loop(bound: BoundServer) {
     // Ensure watchdog exits cleanly with zero leaked threads.
     state.shutdown.store(true, Ordering::SeqCst);
     state.notify_all_waiters();
-    let _ = watchdog_handle.join();
+    if watchdog_handle.join().is_err() {
+        eprintln!("worker thread panicked");
+    }
 
     // Wait briefly for any in-flight RPC response (such as `evolution.promote`
     // or `shim.drain`) to flush to the peer before unlinking the socket and
     // returning from `serve_blocking`.
     {
         let deadline = Instant::now() + Duration::from_millis(500);
-        let mut guard = state.watchdog_mu.lock().unwrap();
+        let mut guard = state
+            .watchdog_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while state.in_flight_rpcs.load(Ordering::SeqCst) > 0 {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (next_guard, timeout) = state.watchdog_cv.wait_timeout(guard, remaining).unwrap();
+            let (next_guard, timeout) = state
+                .watchdog_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard = next_guard;
             if timeout.timed_out() {
                 break;
@@ -614,8 +668,10 @@ fn run_accept_loop(bound: BoundServer) {
 
     if let Some(expected_id) = bound_sock_identity
         && fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino())) == Some(expected_id)
+        && let Err(error) = fs::remove_file(&sock_path)
+        && error.kind() != std::io::ErrorKind::NotFound
     {
-        let _ = fs::remove_file(&sock_path);
+        eprintln!("cleanup failed: {}", error.kind());
     }
 }
 
@@ -696,7 +752,9 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
                     Ok(r) => r,
                     Err(err) => {
-                        let _ = send_err(&mut writer, Value::Null, -32700, err.to_string());
+                        if send_err(&mut writer, Value::Null, -32700, err.to_string()).is_err() {
+                            return;
+                        }
                         continue;
                     }
                 };
@@ -718,12 +776,20 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                         // Half-close write and wait briefly for peer EOF so the
                         // client finishes reading the JSON-RPC response line
                         // before the watchdog tears down the daemon process.
-                        let _ = writer.shutdown(std::net::Shutdown::Write);
-                        let _ = reader
+                        if writer.shutdown(std::net::Shutdown::Write).is_err() {
+                            eprintln!("orditela: shutdown failed");
+                        }
+                        if reader
                             .get_ref()
-                            .set_read_timeout(Some(Duration::from_millis(50)));
+                            .set_read_timeout(Some(Duration::from_millis(50)))
+                            .is_err()
+                        {
+                            eprintln!("orditela: get_ref failed");
+                        }
                         let mut drain_buf = [0u8; 64];
-                        let _ = reader.read(&mut drain_buf);
+                        if reader.read(&mut drain_buf).is_err() {
+                            eprintln!("orditela: read failed");
+                        }
                         drop(rpc_guard);
                         break;
                     }
@@ -736,7 +802,9 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
 
 fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<DaemonState>) {
     let Some(task_id) = params.get("task_id").and_then(Value::as_str) else {
-        let _ = send_err(writer, id, -32602, "missing task_id");
+        if send_err(writer, id, -32602, "missing task_id").is_err() {
+            return;
+        }
         return;
     };
     let mut cursor = params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
@@ -744,21 +812,31 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
     loop {
         // Snapshot the monotonic notification counter BEFORE reading the ledger
         // so no event or completion signal can be missed between query and wait.
-        let observed_gen = *state.event_cv_mu.lock().unwrap();
+        let observed_gen = *state
+            .event_cv_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let (events, snap) = {
-            let kernel = state.kernel.lock().unwrap();
+            let kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let events = match kernel.events_since(Some(task_id), cursor, 256) {
                 Ok(ev) => ev,
                 Err(err) => {
-                    let _ = send_err(writer, id, -32000, err.to_string());
+                    if send_err(writer, id, -32000, err.to_string()).is_err() {
+                        return;
+                    }
                     return;
                 }
             };
             let snap = match kernel.task_snapshot(task_id) {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = send_err(writer, id, -32004, err.to_string());
+                    if send_err(writer, id, -32004, err.to_string()).is_err() {
+                        return;
+                    }
                     return;
                 }
             };
@@ -783,35 +861,53 @@ fn handle_stream(writer: &mut UnixStream, id: Value, params: Value, state: &Arc<
             continue;
         }
 
-        let still_active = state.active_runs.lock().unwrap().contains_key(task_id);
+        let still_active = state
+            .active_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(task_id);
         if (snap.state.is_terminal() || snap.state == TaskState::Yielded) && !still_active {
-            let _ = send_ok(
+            if send_ok(
                 writer,
                 id,
                 json!({
                     "task": snap,
                     "next_cursor": cursor,
                 }),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             return;
         }
         if state.shutdown.load(Ordering::SeqCst) {
-            let _ = send_ok(
+            if send_ok(
                 writer,
                 id,
                 json!({
                     "task": snap,
                     "next_cursor": cursor,
                 }),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             return;
         }
 
         // Park directly on the Condvar (zero per-stream Tokio runtime overhead,
         // zero CPU / SQLite polling while waiting).
-        let mut guard = state.event_cv_mu.lock().unwrap();
+        let mut guard = state
+            .event_cv_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *guard == observed_gen && !state.shutdown.load(Ordering::SeqCst) {
-            guard = state.event_cv.wait(guard).unwrap();
+            guard = state
+                .event_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -829,14 +925,20 @@ fn dispatch_rpc(
                 .get("task_id")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing task_id".to_owned()))?;
-            let kernel = state.kernel.lock().unwrap();
+            let kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let snap = kernel
                 .task_snapshot(task_id)
                 .map_err(|e| (-32004, e.to_string()))?;
             Ok(json!({ "task": snap }))
         }
         "task.list" => {
-            let kernel = state.kernel.lock().unwrap();
+            let kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tasks = kernel.list_tasks().map_err(|e| (-32000, e.to_string()))?;
             Ok(json!({ "tasks": tasks }))
         }
@@ -844,13 +946,20 @@ fn dispatch_rpc(
             let task_id = params.get("task_id").and_then(Value::as_str);
             let after_seq = params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(256) as usize;
-            let kernel = state.kernel.lock().unwrap();
+            let kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let events = kernel
                 .events_since(task_id, after_seq, limit)
                 .map_err(|e| (-32000, e.to_string()))?;
             let next_cursor = events.last().map(|e| e.seq).unwrap_or(after_seq);
             let done = if let Some(tid) = task_id {
-                let still_active = state.active_runs.lock().unwrap().contains_key(tid);
+                let still_active = state
+                    .active_runs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(tid);
                 !still_active
                     && kernel.task_snapshot(tid).is_ok_and(|s| {
                         (s.state.is_terminal() || s.state == TaskState::Yielded)
@@ -884,7 +993,10 @@ fn dispatch_rpc(
                     .decode(&p.continuation_b64)
                     .map_err(|e| (-32602, format!("invalid continuation_b64: {e}")))?
             };
-            let mut kernel = state.kernel.lock().unwrap();
+            let mut kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let snap = kernel
                 .yield_task(&p.task_id, p.reason.into(), p.wake.into(), continuation)
                 .map_err(|e| (-32001, e.to_string()))?;
@@ -901,7 +1013,10 @@ fn dispatch_rpc(
             }
             let p: ResumeParams =
                 serde_json::from_value(params).map_err(|e| (-32602, e.to_string()))?;
-            let mut kernel = state.kernel.lock().unwrap();
+            let mut kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let snap = kernel
                 .resume_task_unchecked(&p.task_id, p.wake.into())
                 .map_err(|e| (-32001, e.to_string()))?;
@@ -915,10 +1030,18 @@ fn dispatch_rpc(
                 .get("task_id")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing task_id".to_owned()))?;
-            if let Some(active) = state.active_runs.lock().unwrap().get(task_id) {
+            if let Some(active) = state
+                .active_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(task_id)
+            {
                 active.cancel_flag.store(true, Ordering::SeqCst);
             }
-            let mut kernel = state.kernel.lock().unwrap();
+            let mut kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let snap = kernel
                 .cancel_task_unchecked(task_id)
                 .map_err(|e| (-32004, e.to_string()))?;
@@ -944,7 +1067,10 @@ fn dispatch_rpc(
                 .transpose()
                 .map_err(|e| (-32602, format!("invalid settled_outcome_b64: {e}")))?;
             let eid: EffectId = p.effect_id.into();
-            let mut kernel = state.kernel.lock().unwrap();
+            let mut kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let effect = kernel
                 .reconcile_effect(&p.task_id, &eid, |_| outcome)
                 .map_err(|e| (-32001, e.to_string()))?;
@@ -993,7 +1119,7 @@ fn dispatch_rpc(
             let policy = state
                 .policy_cache
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_admit(&resolved_json)
                 .map_err(|e| (-32002, e))?;
             let (channel, decision) = policy
@@ -1016,7 +1142,10 @@ fn dispatch_rpc(
                 .unwrap_or(false);
             state.draining.store(true, Ordering::SeqCst);
             if force {
-                let runs = state.active_runs.lock().unwrap();
+                let runs = state
+                    .active_runs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for run in runs.values() {
                     run.cancel_flag.store(true, Ordering::SeqCst);
                 }
@@ -1136,7 +1265,7 @@ fn handle_evolution(
     state
         .active_runs
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(evo_id.clone(), ActiveRun { cancel_flag });
 
     struct DaemonKernelSink<'a> {
@@ -1148,7 +1277,11 @@ fn handle_evolution(
             &mut self,
             f: impl FnOnce(&mut LocalKernel) -> Result<R, HostError>,
         ) -> Result<R, HostError> {
-            let mut kernel = self.state.kernel.lock().unwrap();
+            let mut kernel = self
+                .state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             f(&mut kernel)
         }
 
@@ -1173,7 +1306,10 @@ fn handle_evolution(
         Ok(mut receipt) => {
             if trigger_drain && receipt.verdict.is_promotable() {
                 state.draining.store(true, Ordering::SeqCst);
-                let mut kernel = state.kernel.lock().unwrap();
+                let mut kernel = state
+                    .kernel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Ok(ev) = kernel.append_event(
                     &evo_id,
                     SupervisionEventKind::EvolutionReloadScheduled {
@@ -1184,7 +1320,10 @@ fn handle_evolution(
                     drop(kernel);
                     state.notify_event(ev.seq);
                 }
-                let mut kernel = state.kernel.lock().unwrap();
+                let mut kernel = state
+                    .kernel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Ok(ev) = kernel.append_event(&evo_id, SupervisionEventKind::Draining) {
                     drop(kernel);
                     state.notify_event(ev.seq);
@@ -1195,14 +1334,22 @@ fn handle_evolution(
             receipt
         }
         Err(err) => {
-            state.active_runs.lock().unwrap().remove(&evo_id);
+            state
+                .active_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&evo_id);
             state.touch();
             state.notify_all_waiters();
             return Err((-32005, err.to_string()));
         }
     };
 
-    state.active_runs.lock().unwrap().remove(&evo_id);
+    state
+        .active_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&evo_id);
     state.touch();
     state.notify_all_waiters();
     Ok(json!({ "receipt": receipt }))
@@ -1244,7 +1391,10 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
         }
     };
     let snap = {
-        let mut kernel = state.kernel.lock().unwrap();
+        let mut kernel = state
+            .kernel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         kernel
             .admit_task_unchecked(spec.clone())
             .map_err(|e| (-32001, e.to_string()))?
@@ -1258,8 +1408,16 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
 
     let mut spawned = spawn_supervised_process(&state.home, &task_id, &spec, caller_env.as_deref())
         .map_err(|err| {
-            let mut kernel = state.kernel.lock().unwrap();
-            let _ = kernel.update_task_runtime(&task_id, TaskState::Failed, None, None, None);
+            let mut kernel = state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kernel
+                .update_task_runtime(&task_id, TaskState::Failed, None, None, None)
+                .is_err()
+            {
+                eprintln!("orditela: update_task_runtime failed");
+            }
             if let Ok(ev) = kernel.append_event(
                 &task_id,
                 SupervisionEventKind::Stderr {
@@ -1283,15 +1441,22 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
     let pid = spawned.pid();
     let cow_ws = spawned.cow_workspace().map(Path::to_path_buf);
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    state.active_runs.lock().unwrap().insert(
-        task_id.clone(),
-        ActiveRun {
-            cancel_flag: cancel_flag.clone(),
-        },
-    );
+    state
+        .active_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            task_id.clone(),
+            ActiveRun {
+                cancel_flag: cancel_flag.clone(),
+            },
+        );
 
     let running_snap = {
-        let mut kernel = state.kernel.lock().unwrap();
+        let mut kernel = state
+            .kernel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         kernel
             .update_task_runtime(
                 &task_id,
@@ -1337,11 +1502,15 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
             }
         };
 
-        if let Some(h) = out_thread {
-            let _ = h.join();
+        if let Some(h) = out_thread
+            && h.join().is_err()
+        {
+            eprintln!("worker thread panicked");
         }
-        if let Some(h) = err_thread {
-            let _ = h.join();
+        if let Some(h) = err_thread
+            && h.join().is_err()
+        {
+            eprintln!("worker thread panicked");
         }
 
         let final_state = if cancelled {
@@ -1355,16 +1524,22 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
         if has_cow
             && !retain_cow
             && let Ok(mut store) = LayerStore::open(&bg_state.home)
+            && store
+                .finish_workspace(
+                    &bg_task_id,
+                    final_state == TaskState::Completed,
+                    GcPolicy::default(),
+                )
+                .is_err()
         {
-            let _ = store.finish_workspace(
-                &bg_task_id,
-                final_state == TaskState::Completed,
-                GcPolicy::default(),
-            );
+            eprintln!("orditela: finish_workspace failed");
         }
 
         {
-            let mut kernel = bg_state.kernel.lock().unwrap();
+            let mut kernel = bg_state
+                .kernel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Do not overwrite an explicit Yielded state unless cancelled.
             let current_state = kernel
                 .task_snapshot(&bg_task_id)
@@ -1375,8 +1550,12 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
             } else {
                 final_state
             };
-            let _ =
-                kernel.update_task_runtime(&bg_task_id, resolved_state, Some(pid), exit_code, None);
+            if kernel
+                .update_task_runtime(&bg_task_id, resolved_state, Some(pid), exit_code, None)
+                .is_err()
+            {
+                eprintln!("orditela: update_task_runtime failed");
+            }
             if let Ok(ev) = kernel.append_event(
                 &bg_task_id,
                 SupervisionEventKind::Exited {
@@ -1387,7 +1566,11 @@ fn handle_submit(params: Value, state: &Arc<DaemonState>) -> Result<Value, (i32,
                 bg_state.notify_event(ev.seq);
             }
         }
-        bg_state.active_runs.lock().unwrap().remove(&bg_task_id);
+        bg_state
+            .active_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&bg_task_id);
         bg_state.touch();
         bg_state.notify_all_waiters();
     });
@@ -1400,7 +1583,10 @@ fn flush_pipe_batch(state: &DaemonState, task_id: &str, is_stderr: bool, acc: &m
         return;
     }
     let bytes = std::mem::take(acc);
-    let mut kernel = state.kernel.lock().unwrap();
+    let mut kernel = state
+        .kernel
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Ok(ev) = kernel.append_output_chunk(task_id, is_stderr, bytes) {
         drop(kernel);
         state.notify_event(ev.seq);

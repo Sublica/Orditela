@@ -1,34 +1,94 @@
 [package]
 name = "orditela-sdk"
+description = "Embeddable Agent OS kernel SDK with compile-time core-runner and terminal-full profiles, LayerFS workspaces, and binary-immutable defense."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+
+[features]
+default = ["terminal-full"]
+# Slim execution profile: Virtual-Agent scheduling + LayerFS workspace +
+# mandatory full real user environment inheritance + 4-layer binary-immutable
+# orditela-defense (zero gateway, telemetry, AgentOps, or UI dependencies).
+core-runner = [
+    "dep:a4aa",
+    "dep:a4aa-dialects",
+    "dep:agents-with-profiles",
+    "dep:virtual-agent",
+    "dep:ahe",
+    "dep:async-trait",
+    "dep:tokio",
+]
+# Full Apache-2.0 AgentOps runtime integration (AOR + aor-defense + aor-runtime +
+# aor-store + Acativa + Telostate + Nomosica). Excluded from slim core-runner.
+agentops = [
+    "dep:aor",
+    "dep:aor-defense",
+    "dep:aor-runtime",
+    "dep:aor-store",
+    "dep:acativa",
+    "dep:telostate",
+    "dep:nomosica",
+]
+# Full terminal IPC, persistent shim, and native handoff capabilities.
+terminal-ipc = [
+    "dep:a4aa",
+    "dep:a4aa-codex",
+    "dep:a4aa-claude",
+    "dep:rustix",
+    "dep:tempfile",
+    "dep:tokio",
+]
+# Complete terminal runtime profile for full-featured CLI and desktop hosts.
+terminal-full = ["core-runner", "agentops", "terminal-ipc"]
 
 [dependencies]
 base64 = "0.22"
-orditela-core = { path = "../orditela-core" }
-orditela-evolution = { path = "../orditela-evolution" }
-orditela-policy-eval = { path = "../orditela-policy-eval" }
-orditela-policy-ir = { path = "../orditela-policy-ir" }
-orditela-sandbox = { path = "../orditela-sandbox" }
-orditela-shell = { path = "../orditela-shell" }
+orditela-core = { version = "0.1.1", path = "../orditela-core" }
+# Binary-immutable defense is ALWAYS compiled into orditela-sdk regardless of features.
+orditela-defense = { version = "0.1.1", path = "../orditela-defense" }
+orditela-evolution = { version = "0.1.1", path = "../orditela-evolution" }
+orditela-policy-eval = { version = "0.1.1", path = "../orditela-policy-eval" }
+orditela-policy-ir = { version = "0.1.1", path = "../orditela-policy-ir" }
+orditela-sandbox = { version = "0.1.1", path = "../orditela-sandbox" }
+orditela-shell = { version = "0.1.1", path = "../orditela-shell" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+thiserror = "2"
+
+# core-runner optional dependencies
+a4aa = { version = "0.6.0", optional = true }
+a4aa-dialects = { version = "0.6.0", optional = true }
+agents-with-profiles = { version = "0.3.0", default-features = false, features = ["dialects", "presets"], optional = true }
+virtual-agent = { version = "0.2.0", optional = true }
+ahe = { version = "0.3.1", optional = true }
+async-trait = { version = "0.1", optional = true }
+tokio = { version = "1", features = ["rt", "sync", "macros"], optional = true }
+
+# agentops optional dependencies (pure Apache-2.0, enabled by terminal-full)
+aor = { version = "0.4.1", optional = true }
+aor-defense = { version = "0.4.1", optional = true }
+aor-runtime = { version = "0.4.1", optional = true }
+aor-store = { version = "0.4.1", optional = true }
+acativa = { version = "0.4.0", optional = true }
+telostate = { version = "0.2.0", optional = true }
+nomosica = { version = "0.1.0", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 rusqlite = { version = "0.40", features = ["bundled"] }
 uuid = { version = "1.11", features = ["v4"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-a4aa = "=0.5.2"
-a4aa-codex = "=0.5.0"
-a4aa-claude = "=0.5.0"
-rustix = { version = "1.1.6", features = ["fs", "event", "pipe"] }
-tempfile = "3.27"
-tokio = { version = "1", features = ["rt", "sync", "macros"] }
+a4aa-codex = { version = "0.6.0", optional = true }
+a4aa-claude = { version = "0.6.0", optional = true }
+rustix = { version = "1.1.6", features = ["fs", "event", "pipe"], optional = true }
+tempfile = { version = "3.27", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
+
+[lints]
+workspace = true

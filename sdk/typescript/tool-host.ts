@@ -128,7 +128,7 @@ const digest = /^[0-9a-f]{64}$/;
 function isBinding(value: Record<string, unknown>): value is Record<string, unknown> & ToolBinding {
   return ["domain", "kind", "context", "channel", "binding", "effect", "payload", "plugin"]
     .every((key) => typeof value[key] === "string") &&
-    digest.test(value.plugin as string) && digest.test(value.effect as string) && value.binding !== "" &&
+    digest.test(value["plugin"] as string) && digest.test(value["effect"] as string) && value["binding"] !== "" &&
     ["run", "generation", "epoch", "policy"].every((key) => Number.isSafeInteger(value[key]));
 }
 
@@ -265,9 +265,9 @@ export class ToolHost {
     if ("event" in reply) {
       const { event, ...binding } = reply;
       const permitted = event === "dispatch"
-        ? (command.op === "execute" || command.op === "resume") && command.binding === binding.binding
-        : event === "lookup" && command.op === "recover";
-      if (!permitted || !isBinding(binding) || binding.run !== command.run) this.#abort();
+        ? (command["op"] === "execute" || command["op"] === "resume") && command["binding"] === binding["binding"]
+        : event === "lookup" && command["op"] === "recover";
+      if (!permitted || !isBinding(binding) || binding.run !== command["run"]) this.#abort();
       const receipt = await this.#answer(binding, event === "lookup");
       this.#child.stdin.write(JSON.stringify(receipt) + "\n");
       return this.#result<T>(await this.#read());
@@ -276,9 +276,9 @@ export class ToolHost {
   }
 
   #result<T>(reply: Record<string, unknown>): T {
-    if (reply.ok === false && typeof reply.error === "string") throw new ToolError(reply.error);
-    if (reply.ok !== true || !("data" in reply)) this.#abort();
-    return reply.data as T;
+    if (reply["ok"] === false && typeof reply["error"] === "string") throw new ToolError(reply["error"]);
+    if (reply["ok"] !== true || !("data" in reply)) this.#abort();
+    return reply["data"] as T;
   }
 
   async #read(): Promise<Record<string, unknown>> {

@@ -304,7 +304,12 @@ impl Graph {
     /// Emit stable JSON bytes for this in-memory graph. Map keys and struct
     /// field order are deterministic; no platform-dependent value is present.
     pub fn to_canonical_json(&self) -> String {
-        serde_json::to_string(self).expect("graph IR values are always serializable")
+        // Graph contains only derived JSON values with string map keys. Serializing
+        // into a String cannot encounter writer errors or non-string keys.
+        match serde_json::to_string(self) {
+            Ok(json) => json,
+            Err(error) => unreachable!("invalid graph serialization invariant: {error}"),
+        }
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {

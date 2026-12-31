@@ -23,8 +23,8 @@ impl Journal<'_> {
         self.rev += 1;
         Ok(())
     }
-    fn checkpoint(&self) -> YieldCheckpoint {
-        YieldCheckpoint {
+    fn checkpoint(&self) -> Result<YieldCheckpoint> {
+        Ok(YieldCheckpoint {
             id: self.task.pin.id(),
             fence: Fence {
                 domain_epoch: self.task.pin.epoch,
@@ -33,25 +33,25 @@ impl Journal<'_> {
             },
             reason: YieldReason::Approval,
             wake: WakeCondition::ApprovalGranted,
-            continuation: ContinuationToken::new(self.task.effect.as_bytes()).unwrap(),
-        }
+            continuation: ContinuationToken::new(self.task.effect.as_bytes())
+                .ok_or_else(|| Error::other("invalid continuation"))?,
+        })
     }
 }
 impl Suspension for Journal<'_> {
     type Error = Error;
     fn suspend(&mut self, checkpoint: &YieldCheckpoint) -> Result<()> {
         ensure(
-            self.task.state == State::Ready && *checkpoint == self.checkpoint(),
+            self.task.state == State::Ready && *checkpoint == self.checkpoint()?,
             "invalid_checkpoint",
         )?;
         self.task.state = State::Yielded;
         self.persist()
     }
     fn suspended(&self, id: &EffectId) -> Result<Option<YieldCheckpoint>> {
-        Ok(
-            (self.task.state == State::Yielded && *id == self.task.pin.id())
-                .then(|| self.checkpoint()),
-        )
+        (self.task.state == State::Yielded && *id == self.task.pin.id())
+            .then(|| self.checkpoint())
+            .transpose()
     }
     fn release(&mut self, id: &EffectId) -> Result<()> {
         // Reservation/stop replaces the checkpoint atomically; a separate
@@ -98,7 +98,13 @@ impl Ledger for Journal<'_> {
                 Lifecycle::Completed,
                 Effect::Settled(Receipt {
                     id: id.clone(),
-                    outcome: self.task.outcome.as_ref().unwrap().as_bytes().to_vec(),
+                    outcome: self
+                        .task
+                        .outcome
+                        .as_ref()
+                        .ok_or_else(|| Error::other("missing settled outcome"))?
+                        .as_bytes()
+                        .to_vec(),
                 }),
             ),
             State::Stopped => (Lifecycle::Stopped, Effect::Unsent),
@@ -242,7 +248,7 @@ pub(super) fn drive(
         pin: &pin,
     };
     if matches!(cmd, Command::Yield { .. }) {
-        let mut approval = Approval(journal.checkpoint().continuation);
+        let mut approval = Approval(journal.checkpoint()?.continuation);
         let result =
             app.session
                 .perform_pinned(&perform, &mut [&mut gate], &mut approval, &mut journal)?;

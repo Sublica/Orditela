@@ -1,3 +1,4 @@
+#![cfg(test)]
 use orditela_sdk::runtime::{Runtime, Store};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, io, rc::Rc};

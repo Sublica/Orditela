@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Second-host end-to-end: write, review, revocation and crash recovery
 //! through the `orditela-core` public API only. The headless storage
 //! implementation does not depend on `orditela-local` or SQLite.

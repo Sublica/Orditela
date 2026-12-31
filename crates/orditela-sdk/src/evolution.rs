@@ -345,7 +345,7 @@ mod runner {
         ledger_spec.cwd = Some(workspace_root.clone());
         ledger_spec.env_policy = req.env_policy.clone();
         sink.with_kernel(|k| {
-            let _ = k.admit_task_unchecked(ledger_spec)?;
+            k.admit_task_unchecked(ledger_spec)?;
             k.update_task_runtime(&evolution_id, TaskState::Running, None, None, None)
         })?;
 
@@ -622,7 +622,12 @@ mod runner {
                 receipt.status,
                 PromotionStatus::GatesFailed | PromotionStatus::KernelBoundaryFrozen
             );
-            let _ = store.finish_workspace(&evolution_id, succeeded, GcPolicy::default());
+            if store
+                .finish_workspace(&evolution_id, succeeded, GcPolicy::default())
+                .is_err()
+            {
+                eprintln!("orditela: finish_workspace failed");
+            }
         }
 
         Ok(receipt)
@@ -1055,5 +1060,8 @@ pub use runner::{
     discover_changed_paths,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub(crate) use runner::{KernelSink, run_evolution_pipeline};

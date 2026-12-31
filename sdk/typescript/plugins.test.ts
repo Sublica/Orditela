@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { ToolError, ToolHost, type ToolPort } from "./orditela.ts";
+import { Bridge, ToolError, ToolHost, type ToolPort } from "./orditela.ts";
 
 const preserve = new URL("../../examples/ts-plugins/preserve.mjs", import.meta.url);
 const trim = new URL("../../examples/ts-plugins/trim.mjs", import.meta.url);
@@ -43,7 +43,7 @@ test("closed or confused peers cannot dispatch on a lookup", async () => {
 });
 
 for (const name of ["local", "headless"]) {
-  const binary = resolve(process.env.ORDITELA_BIN_DIR ?? join(import.meta.dirname, "../../target/debug"),
+  const binary = resolve(process.env["ORDITELA_BIN_DIR"] ?? join(import.meta.dirname, "../../target/debug"),
     `orditela-${name}-runtime`);
 
   const both = (run: number) => ({ ...request(run), channels: ["a", "b"] });
@@ -52,7 +52,7 @@ for (const name of ["local", "headless"]) {
     const artifacts = new Map<string, string>();
     const host = await ToolHost.start(binary, [root], {
       execute({ effect }, { model, text }) {
-        if (model === "offline-b") artifacts.set(effect, text);
+        if (model === "offline-b" && text !== undefined) artifacts.set(effect, text);
         return { effect, outcome: artifacts.has(effect) ? "stored" : "unavailable" };
       },
       lookup() { return null; },
@@ -266,3 +266,21 @@ for (const name of ["local", "headless"]) {
     assert.deepEqual(JSON.parse(settled.outcome ?? "null"), { ok: true, files: ["note.md"] });
   });
 }
+
+test("bridge rejects invalid bytes and retires pending reads on EOF", { skip: process.platform === "win32" }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const peer = join(dir, "peer");
+  await writeFile(peer, "#!/bin/sh\nread -r line\necho SETTLED 0g\nread -r line\necho SETTLED a\nread -r line\n");
+  await chmod(peer, 0o700);
+  const bridge = await Bridge.start(peer);
+  try {
+    const send = () => bridge.perform(1, 1, "echo", "hello");
+    await assert.rejects(send(), /invalid hex/);
+    await assert.rejects(send(), /invalid hex/);
+    await assert.rejects(send(), /closed/);
+    await assert.rejects(send(), /closed/);
+  } finally {
+    await bridge.close();
+  }
+});

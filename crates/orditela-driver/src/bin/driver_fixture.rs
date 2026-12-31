@@ -10,18 +10,18 @@ use std::path::{Path, PathBuf};
 
 use orditela_driver::wire::{Binary, Line, Reply, Request, Wire};
 
-fn append(dir: &Path, name: &str, line: &str) {
+fn append(dir: &Path, name: &str, line: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(name))
-        .unwrap();
-    file.write_all(line.as_bytes()).unwrap();
-    file.write_all(b"\n").unwrap();
-    file.sync_data().unwrap();
+        .open(dir.join(name))?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_data()?;
+    Ok(())
 }
 
-fn serve<W: Wire>(mode: &str, dir: &Path) {
+fn serve<W: Wire>(mode: &str, dir: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut input = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -45,8 +45,8 @@ fn serve<W: Wire>(mode: &str, dir: &Path) {
                         caps,
                     },
                 };
-                W::write_reply(&mut output, &reply).unwrap();
-                output.flush().unwrap();
+                W::write_reply(&mut output, &reply)?;
+                output.flush()?;
                 if mode == "refuse" {
                     std::process::exit(7);
                 }
@@ -58,17 +58,17 @@ fn serve<W: Wire>(mode: &str, dir: &Path) {
                 ..
             } => {
                 // The external effect commits before any reply leaves.
-                append(dir, "writes.log", "1");
+                append(dir, "writes.log", "1")?;
                 append(
                     dir,
                     "receipts.log",
                     &format!("{run} {attempt} {ordinal} committed"),
-                );
+                )?;
                 match mode {
                     "lost" => std::process::exit(3),
                     "unknown-stop" => {
-                        W::write_reply(&mut output, &Reply::Stop { code: 0x99 }).unwrap();
-                        output.flush().unwrap();
+                        W::write_reply(&mut output, &Reply::Stop { code: 0x99 })?;
+                        output.flush()?;
                         std::process::exit(5);
                     }
                     "wrong-id" => {
@@ -80,9 +80,8 @@ fn serve<W: Wire>(mode: &str, dir: &Path) {
                                 ordinal,
                                 outcome: b"committed".to_vec(),
                             },
-                        )
-                        .unwrap();
-                        output.flush().unwrap();
+                        )?;
+                        output.flush()?;
                     }
                     _ => {
                         W::write_reply(
@@ -93,9 +92,8 @@ fn serve<W: Wire>(mode: &str, dir: &Path) {
                                 ordinal,
                                 outcome: b"committed".to_vec(),
                             },
-                        )
-                        .unwrap();
-                        output.flush().unwrap();
+                        )?;
+                        output.flush()?;
                     }
                 }
             }
@@ -122,19 +120,24 @@ fn serve<W: Wire>(mode: &str, dir: &Path) {
                         ordinal,
                     }
                 };
-                W::write_reply(&mut output, &reply).unwrap();
-                output.flush().unwrap();
+                W::write_reply(&mut output, &reply)?;
+                output.flush()?;
             }
         }
     }
+    Ok(())
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let Ok(spec) = std::env::var("ORDITELA_DRIVER_FIXTURE") else {
         std::process::exit(64)
     };
-    let (proto, rest) = spec.split_once(':').unwrap();
-    let (mode, dir) = rest.split_once(':').unwrap();
+    let (proto, rest) = spec
+        .split_once(':')
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let (mode, dir) = rest
+        .split_once(':')
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
     let dir = PathBuf::from(dir);
     match proto {
         "line" => serve::<Line>(mode, &dir),

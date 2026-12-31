@@ -1,14 +1,18 @@
 [package]
 name = "orditela-evolution"
+description = "Deterministic policy graph, bounded Wasm policy, and three-tier self-evolution gates for Orditela."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [dependencies]
-orditela-policy-eval = { path = "../orditela-policy-eval" }
-orditela-policy-ir = { path = "../orditela-policy-ir" }
+orditela-policy-eval = { version = "0.1.1", path = "../orditela-policy-eval" }
+orditela-policy-ir = { version = "0.1.1", path = "../orditela-policy-ir" }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 wasmi = { version = "2.0.0", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
+
+[lints]
+workspace = true

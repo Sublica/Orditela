@@ -310,14 +310,22 @@ fn put_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn put_str(out: &mut Vec<u8>, text: &str) {
-    put_u16(out, text.len() as u16);
+fn put_str(out: &mut Vec<u8>, text: &str) -> io::Result<()> {
+    put_u16(
+        out,
+        u16::try_from(text.len()).map_err(|_| invalid("str too long"))?,
+    );
     out.extend_from_slice(text.as_bytes());
+    Ok(())
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u32(out, bytes.len() as u32);
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    put_u32(
+        out,
+        u32::try_from(bytes.len()).map_err(|_| invalid("bytes too long"))?,
+    );
     out.extend_from_slice(bytes);
+    Ok(())
 }
 
 struct Cursor<'a> {
@@ -378,23 +386,27 @@ fn triple(cursor: &mut Cursor<'_>) -> Option<(i64, i64, i64)> {
 pub struct Binary;
 
 impl Binary {
-    fn frame(body: &[u8]) -> Vec<u8> {
+    fn frame(body: &[u8]) -> io::Result<Vec<u8>> {
+        let length = u32::try_from(body.len()).map_err(|_| invalid("frame too long"))?;
         let mut frame = Vec::with_capacity(4 + body.len());
-        put_u32(&mut frame, body.len() as u32);
+        put_u32(&mut frame, length);
         frame.extend_from_slice(body);
-        frame
+        Ok(frame)
     }
 
-    fn body_request(request: &Request) -> Vec<u8> {
+    fn body_request(request: &Request) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
         match request {
             Request::Hello { min, max, caps } => {
                 body.push(TAG_HELLO);
                 put_u16(&mut body, *min);
                 put_u16(&mut body, *max);
-                put_u16(&mut body, caps.len() as u16);
+                put_u16(
+                    &mut body,
+                    u16::try_from(caps.len()).map_err(|_| invalid("too many capabilities"))?,
+                );
                 for cap in caps {
-                    put_str(&mut body, cap);
+                    put_str(&mut body, cap)?;
                 }
             }
             Request::Perform {
@@ -408,8 +420,8 @@ impl Binary {
                 put_i64(&mut body, *run);
                 put_i64(&mut body, *attempt);
                 put_i64(&mut body, *ordinal);
-                put_str(&mut body, kind);
-                put_bytes(&mut body, payload);
+                put_str(&mut body, kind)?;
+                put_bytes(&mut body, payload)?;
             }
             Request::Lookup {
                 run,
@@ -422,18 +434,21 @@ impl Binary {
                 put_i64(&mut body, *ordinal);
             }
         }
-        body
+        Ok(body)
     }
 
-    fn body_reply(reply: &Reply) -> Vec<u8> {
+    fn body_reply(reply: &Reply) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
         match reply {
             Reply::Welcome { version, caps } => {
                 body.push(TAG_WELCOME);
                 put_u16(&mut body, *version);
-                put_u16(&mut body, caps.len() as u16);
+                put_u16(
+                    &mut body,
+                    u16::try_from(caps.len()).map_err(|_| invalid("too many capabilities"))?,
+                );
                 for cap in caps {
-                    put_str(&mut body, cap);
+                    put_str(&mut body, cap)?;
                 }
             }
             Reply::Refuse { code } => {
@@ -450,7 +465,7 @@ impl Binary {
                 put_i64(&mut body, *run);
                 put_i64(&mut body, *attempt);
                 put_i64(&mut body, *ordinal);
-                put_bytes(&mut body, outcome);
+                put_bytes(&mut body, outcome)?;
             }
             Reply::Stop { code } => {
                 body.push(TAG_STOP);
@@ -466,7 +481,7 @@ impl Binary {
                 put_i64(&mut body, *run);
                 put_i64(&mut body, *attempt);
                 put_i64(&mut body, *ordinal);
-                put_bytes(&mut body, outcome);
+                put_bytes(&mut body, outcome)?;
             }
             Reply::Miss {
                 run,
@@ -479,7 +494,7 @@ impl Binary {
                 put_i64(&mut body, *ordinal);
             }
         }
-        body
+        Ok(body)
     }
 
     fn frame_of(read: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
@@ -504,7 +519,7 @@ impl Wire for Binary {
     const VERSION: u16 = 1;
 
     fn write_request(write: &mut impl Write, request: &Request) -> io::Result<()> {
-        write.write_all(&Self::frame(&Self::body_request(request)))
+        write.write_all(&Self::frame(&Self::body_request(request)?)?)
     }
 
     fn read_request(read: &mut impl BufRead) -> io::Result<Option<Request>> {
@@ -544,7 +559,7 @@ impl Wire for Binary {
     }
 
     fn write_reply(write: &mut impl Write, reply: &Reply) -> io::Result<()> {
-        write.write_all(&Self::frame(&Self::body_reply(reply)))
+        write.write_all(&Self::frame(&Self::body_reply(reply)?)?)
     }
 
     fn read_reply(read: &mut impl BufRead) -> io::Result<Option<Reply>> {
@@ -600,5 +615,34 @@ impl Wire for Binary {
             Some(reply) if cursor.done() => Ok(Some(reply)),
             _ => Err(invalid("unknown reply")),
         }
+    }
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    #[test]
+    fn binary_lengths_are_checked_before_emitting_a_frame() {
+        let mut out = Vec::new();
+        let hello = |caps| Request::Hello {
+            min: 1,
+            max: 1,
+            caps,
+        };
+        let max = usize::from(u16::MAX);
+        for request in [
+            hello(vec!["x".repeat(max + 1)]),
+            hello(vec![String::new(); max + 1]),
+        ] {
+            assert!(Binary::write_request(&mut out, &request).is_err());
+            assert!(out.is_empty());
+        }
+        let request = hello(vec!["x".repeat(max)]);
+        Binary::write_request(&mut out, &request).unwrap();
+        assert_eq!(
+            Binary::read_request(&mut out.as_slice()).unwrap(),
+            Some(request)
+        );
     }
 }

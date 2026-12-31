@@ -192,6 +192,19 @@ impl<W: Wire> ProcessDriver<W> {
     /// return a session that may dispatch. Every refusal happens before
     /// any side effect.
     pub fn spawn(mut command: Command) -> Result<Self, Negotiate> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let high_risk_only = orditela_defense::CommandDefensePolicy {
+            enabled: false,
+            ..orditela_defense::CommandDefensePolicy::default()
+        };
+        if orditela_defense::evaluate_process_spawn(&high_risk_only, &program, &args).is_high_risk()
+        {
+            return Err(Negotiate::Refused);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -200,8 +213,14 @@ impl<W: Wire> ProcessDriver<W> {
         let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => (stdin, BufReader::new(stdout)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Err(error) = child.kill()
+                    && error.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    eprintln!("child termination failed: {}", error.kind());
+                }
+                if let Err(error) = child.wait() {
+                    eprintln!("child reap failed: {}", error.kind());
+                }
                 return Err(Negotiate::Spawn);
             }
         };
@@ -219,8 +238,14 @@ impl<W: Wire> ProcessDriver<W> {
         match driver.handshake() {
             Ok(session) => driver.session = session,
             Err(error) => {
-                let _ = driver.child.kill();
-                let _ = driver.child.wait();
+                if let Err(error) = driver.child.kill()
+                    && error.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    eprintln!("child termination failed: {}", error.kind());
+                }
+                if let Err(error) = driver.child.wait() {
+                    eprintln!("child reap failed: {}", error.kind());
+                }
                 return Err(error);
             }
         }
@@ -348,7 +373,13 @@ impl<W: Wire> Executor<Call, Vec<u8>> for ProcessDriver<W> {
 
 impl<W: Wire> Drop for ProcessDriver<W> {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = self.child.kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            eprintln!("child termination failed: {}", error.kind());
+        }
+        if let Err(error) = self.child.wait() {
+            eprintln!("child reap failed: {}", error.kind());
+        }
     }
 }

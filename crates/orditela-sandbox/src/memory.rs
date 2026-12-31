@@ -807,7 +807,9 @@ impl MemoryControl {
                     // The terminal measurement is a single-consumer receipt.
                     // Removing it after consumption prevents stale evidence
                     // from being attributed to a later guard pid reuse.
-                    let _ = std::fs::remove_file(&path);
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        eprintln!("memory cleanup: {}", error.kind());
+                    }
                 }
                 Ok(measurement)
             }

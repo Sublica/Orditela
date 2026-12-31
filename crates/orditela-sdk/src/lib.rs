@@ -6,21 +6,41 @@
 //! executable non-Rust SDKs (Go, Dart, TypeScript) speak to.
 #![forbid(unsafe_code)]
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub mod agent;
+#[cfg(feature = "agentops")]
+pub mod agentops;
 pub mod capability;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub mod coordination;
+pub use orditela_defense as defense;
 pub mod evolution;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod host;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub mod ipc;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod layerfs;
 pub mod policy;
+#[cfg(all(
+    feature = "core-runner",
+    any(target_os = "macos", target_os = "linux", windows)
+))]
+pub mod runner;
 pub mod runtime;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub mod work;
 
 #[cfg(any(unix, windows))]

@@ -679,20 +679,30 @@ impl MemoryGovernorHandle {
             let stop_state = stop_state.clone();
             std::thread::spawn(move || {
                 let (lock, cv) = &*stop_state;
-                let mut stopped = lock.lock().unwrap();
+                let mut stopped = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 while !*stopped {
                     if governor.is_idle() {
                         // Zero idle CPU wakeups: park until stopped.
-                        stopped = cv.wait(stopped).unwrap();
+                        stopped = cv
+                            .wait(stopped)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         continue;
                     }
                     drop(stopped);
-                    let _ = governor.control_cycle();
-                    stopped = lock.lock().unwrap();
+                    if governor.control_cycle().is_err() {
+                        eprintln!("memory control cycle failed");
+                    }
+                    stopped = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if *stopped {
                         break;
                     }
-                    let (next, _) = cv.wait_timeout(stopped, governor.interval()).unwrap();
+                    let (next, _) = cv
+                        .wait_timeout(stopped, governor.interval())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     stopped = next;
                 }
             })
@@ -707,10 +717,14 @@ impl MemoryGovernorHandle {
 impl Drop for MemoryGovernorHandle {
     fn drop(&mut self) {
         let (lock, cv) = &*self.stop_state;
-        *lock.lock().unwrap() = true;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         cv.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("worker thread panicked");
         }
     }
 }

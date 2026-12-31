@@ -1,3 +1,4 @@
+#![cfg(test)]
 use orditela_local::LocalHost as Host;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_orditela-local-runtime");

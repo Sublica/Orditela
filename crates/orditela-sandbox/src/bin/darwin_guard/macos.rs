@@ -96,10 +96,13 @@ fn parse(args: &[String]) -> Result<Config, String> {
 
 fn report(name: &str, verdict: bool) {
     println!("{name}={}", if verdict { "ok" } else { "fail" });
-    let _ = std::io::stdout().flush();
+    if let Err(error) = std::io::stdout().flush() {
+        eprintln!("guard I/O failed: {}", error.kind());
+    }
 }
 
 fn probe() -> ExitCode {
+    // SAFETY: getpid takes no arguments or pointers.
     let pid = unsafe { libc::getpid() };
     report("rusage", phys_footprint(pid).is_some());
     report(
@@ -120,6 +123,10 @@ fn phys_footprint(pid: libc::pid_t) -> Option<u64> {
     // requested by RUSAGE_INFO_V4. Despite libc's pointer-to-pointer type,
     // Darwin writes the structure directly into this buffer.
     let result =
+        // SAFETY: `usage` points to uniquely owned, aligned, writable storage with
+        // the exact layout requested by `RUSAGE_INFO_V4`. Despite `libc`'s
+        // pointer-to-pointer signature, Darwin writes `rusage_info_v4` directly into
+        // this buffer.
         unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
     if result != 0 {
         return None;
@@ -270,7 +277,9 @@ fn host_memory_query() -> ExitCode {
             pressure: host.pressure(),
         })
     );
-    let _ = std::io::stdout().flush();
+    if let Err(error) = std::io::stdout().flush() {
+        eprintln!("guard I/O failed: {}", error.kind());
+    }
     ExitCode::SUCCESS
 }
 
@@ -400,7 +409,9 @@ fn measure(pids: &[libc::pid_t]) -> Sample {
 
 fn emit(event: ResourceEvent) {
     eprintln!("{}", encode_resource_event(event));
-    let _ = std::io::stderr().flush();
+    if let Err(error) = std::io::stderr().flush() {
+        eprintln!("guard I/O failed: {}", error.kind());
+    }
 }
 
 fn sweep_tree(root: libc::pid_t, cache: &mut TreeCache, graceful: bool) {
@@ -452,7 +463,9 @@ fn sweep_tree(root: libc::pid_t, cache: &mut TreeCache, graceful: bool) {
 
 fn terminate_tree(root: libc::pid_t, cache: &mut TreeCache, child: &mut Child) {
     sweep_tree(root, cache, true);
-    let _ = child.wait();
+    if let Err(error) = child.wait() {
+        eprintln!("guard I/O failed: {}", error.kind());
+    }
 }
 
 fn kill_tree(root: libc::pid_t, cache: &mut TreeCache) {
@@ -549,8 +562,12 @@ fn spawn_watchdog() -> Result<Child, std::io::Error> {
 }
 
 fn reap_watchdog(watchdog: &mut Child) {
-    let _ = watchdog.kill();
-    let _ = watchdog.wait();
+    if let Err(error) = watchdog.kill() {
+        eprintln!("guard I/O failed: {}", error.kind());
+    }
+    if let Err(error) = watchdog.wait() {
+        eprintln!("guard I/O failed: {}", error.kind());
+    }
 }
 
 fn watchdog() -> ExitCode {
@@ -631,8 +648,10 @@ fn write_tree_status(
         effective_hard_cap_bytes: limits.memory_hard_cap_bytes,
         exceeded,
     };
-    if std::fs::write(&temporary, encode_tree_memory_measurement(measurement)).is_ok() {
-        let _ = std::fs::rename(&temporary, path);
+    if let Err(error) = std::fs::write(&temporary, encode_tree_memory_measurement(measurement))
+        .and_then(|()| std::fs::rename(&temporary, path))
+    {
+        eprintln!("guard measurement publication failed: {}", error.kind());
     }
 }
 
@@ -645,7 +664,11 @@ fn apply_tree_action(
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let _ = std::fs::remove_file(path);
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cleanup failed: {}", error.kind());
+    }
     match text.trim() {
         "resume" => {
             *held = false;
@@ -722,7 +745,7 @@ fn guard(config: Config) -> ExitCode {
     let endpoint = |path: PathBuf| {
         config
             .control_dir
-            .join(path.file_name().expect("guard file name"))
+            .join(path.file_name().unwrap_or(path.as_os_str()))
     };
     let control = endpoint(darwin_control_path(guard_pid));
     let status = endpoint(darwin_status_path(guard_pid));
@@ -753,8 +776,16 @@ fn guard(config: Config) -> ExitCode {
     if !registered {
         terminate_tree(root, &mut cache, &mut child);
         reap_watchdog(&mut watchdog);
-        let _ = std::fs::remove_file(&control);
-        let _ = std::fs::remove_file(&status);
+        if let Err(error) = std::fs::remove_file(&control)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
+        if let Err(error) = std::fs::remove_file(&status)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
+        }
         eprintln!("orditela-darwin-guard: lifecycle watchdog registration failed");
         return ExitCode::from(70);
     }
@@ -774,8 +805,16 @@ fn guard(config: Config) -> ExitCode {
             Ok(Some(_)) | Err(_) => {
                 terminate_tree(root, &mut cache, &mut child);
                 reap_watchdog(&mut watchdog);
-                let _ = std::fs::remove_file(&control);
-                let _ = std::fs::remove_file(&status);
+                if let Err(error) = std::fs::remove_file(&control)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("cleanup failed: {}", error.kind());
+                }
+                if let Err(error) = std::fs::remove_file(&status)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("cleanup failed: {}", error.kind());
+                }
                 eprintln!("orditela-darwin-guard: lifecycle watchdog exited before the guard");
                 return ExitCode::from(70);
             }
@@ -784,8 +823,16 @@ fn guard(config: Config) -> ExitCode {
         if let Ok(Some(exit_status)) = child.try_wait() {
             terminate_tree(root, &mut cache, &mut child);
             reap_watchdog(&mut watchdog);
-            let _ = std::fs::remove_file(&control);
-            let _ = std::fs::remove_file(&status);
+            if let Err(error) = std::fs::remove_file(&control)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
+            if let Err(error) = std::fs::remove_file(&status)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             return ExitCode::from(exit_status.code().unwrap_or(1).min(255) as u8);
         }
 
@@ -796,20 +843,34 @@ fn guard(config: Config) -> ExitCode {
             let mut wrote_any = false;
             for &pid in &pids {
                 if forwarded_pids.insert(pid) {
-                    let _ = writeln!(stdin, "+{pid}");
+                    if let Err(error) = writeln!(stdin, "+{pid}") {
+                        eprintln!("guard I/O failed: {}", error.kind());
+                    }
                     wrote_any = true;
                 }
             }
-            if wrote_any {
-                let _ = stdin.flush();
+            if wrote_any && let Err(error) = stdin.flush() {
+                eprintln!("guard I/O failed: {}", error.kind());
             }
         }
         if apply_tree_action(&action, &pids, root, &mut externally_held) {
             terminate_tree(root, &mut cache, &mut child);
             reap_watchdog(&mut watchdog);
-            let _ = std::fs::remove_file(&control);
-            let _ = std::fs::remove_file(&status);
-            let _ = std::fs::remove_file(&action);
+            if let Err(error) = std::fs::remove_file(&control)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
+            if let Err(error) = std::fs::remove_file(&status)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
+            if let Err(error) = std::fs::remove_file(&action)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             return ExitCode::from(EXIT_BUDGET_EXCEEDED);
         }
         let sample = measure(&pids);
@@ -838,12 +899,20 @@ fn guard(config: Config) -> ExitCode {
             emit(ResourceEvent::Exceeded(exceeded));
             terminate_tree(root, &mut cache, &mut child);
             reap_watchdog(&mut watchdog);
-            let _ = std::fs::remove_file(&control);
+            if let Err(error) = std::fs::remove_file(&control)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             // The terminal scalar measurement is the single-consumer
             // control-plane receipt. It intentionally outlives the guard so
             // the shell can observe the exact terminal resource truth without
             // scraping workload stdout/stderr; the consumer removes it.
-            let _ = std::fs::remove_file(&action);
+            if let Err(error) = std::fs::remove_file(&action)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed: {}", error.kind());
+            }
             return ExitCode::from(EXIT_BUDGET_EXCEEDED);
         }
 

@@ -88,7 +88,9 @@ where
         .map_err(Fault::Store)?
     {
         Verdict::Conflict(live) => Ok(live),
-        Verdict::Committed(_) => unreachable!("expected -1 cannot equal a live revision"),
+        Verdict::Committed(_) => Err(Fault::Io(io::Error::other(
+            "CAS accepted an impossible live revision",
+        ))),
     }
 }
 
@@ -217,7 +219,9 @@ where
             }
             Verdict::Conflict(live) => {
                 self.heads.insert(artifact.to_owned(), live);
-                let _ = std::fs::remove_dir_all(&snapshot.dir);
+                if let Err(error) = std::fs::remove_dir_all(&snapshot.dir) {
+                    eprintln!("broker cleanup: {}", error.kind());
+                }
                 Ok(Verdict::Conflict(live))
             }
         }
@@ -237,10 +241,17 @@ where
             .with_file_name(format!("{}.promoted-{}", self.name(), self.seq));
         std::fs::rename(&self.root, &scratch)?;
         if let Err(error) = std::fs::rename(&snapshot.dir, &self.root) {
-            let _ = std::fs::rename(&scratch, &self.root);
+            if let Err(rollback) = std::fs::rename(&scratch, &self.root) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("promote failed ({error}); rollback failed ({rollback})"),
+                ));
+            }
             return Err(error);
         }
-        let _ = std::fs::remove_dir_all(&scratch);
+        if let Err(error) = std::fs::remove_dir_all(&scratch) {
+            eprintln!("broker cleanup: {}", error.kind());
+        }
         Ok(())
     }
 

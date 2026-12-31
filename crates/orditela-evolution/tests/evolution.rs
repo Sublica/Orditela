@@ -1,3 +1,4 @@
+#![cfg(test)]
 use orditela_evolution::{
     Case, Error, Grant, Head, Metrics, Observation, Outcome, Policy, Proposal, Proposer, Report,
     Run, approve, evaluate,

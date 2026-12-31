@@ -46,8 +46,14 @@ struct Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(e) = self.child.kill()
+            && e.kind() != std::io::ErrorKind::InvalidInput
+        {
+            eprintln!("test termination failed: {}", e.kind());
+        }
+        if self.child.wait().is_err() {
+            eprintln!("test child reap failed");
+        }
     }
 }
 

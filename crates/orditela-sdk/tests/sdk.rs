@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! SDK coverage: manifest-checked mounts, the routed perform path,
 //! the orditela-bridge wire protocol, and the Go SDK end-to-end run.
 use std::io::{BufRead, BufReader, Write};
@@ -146,8 +147,12 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        let _ = self.stdin.write_all(b"QUIT\n");
-        let _ = self.child.wait();
+        if self.stdin.write_all(b"QUIT\n").is_err() && self.child.kill().is_err() {
+            eprintln!("bridge already closed");
+        }
+        if self.child.wait().is_err() {
+            eprintln!("test child reap failed");
+        }
     }
 }
 

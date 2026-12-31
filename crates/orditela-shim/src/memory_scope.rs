@@ -127,7 +127,9 @@ impl Write for ScopeStream {
 }
 
 fn write_line(writer: &Arc<Mutex<ScopeStream>>, line: &str) -> std::io::Result<()> {
-    let mut stream = writer.lock().unwrap();
+    let mut stream = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()
@@ -266,7 +268,9 @@ where
                 // A disconnected client must not turn the pipe into backpressure
                 // or SIGPIPE for the detached workload. Keep draining and discard
                 // the bytes while preserving the process's execution semantics.
-                let _ = write_line(&writer, &line);
+                if write_line(&writer, &line).is_err() {
+                    eprintln!("orditela write_line failed");
+                }
             }
         })
     })
@@ -286,7 +290,10 @@ impl ScopeWake {
     }
 
     fn notify(&self) {
-        let _guard = self.mu.lock().unwrap();
+        let _guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.cv.notify_all();
     }
 }
@@ -305,8 +312,14 @@ impl ShutdownSignal {
     }
 
     fn trigger(&self) {
-        if let Some(fd) = self.tx.lock().unwrap().as_ref() {
-            let _ = rustix::io::write(fd, &[1u8]);
+        if let Some(fd) = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && rustix::io::write(fd, &[1u8]).is_err()
+        {
+            eprintln!("orditela rustix::io::write failed");
         }
     }
 }
@@ -323,7 +336,9 @@ fn admit_to_scope<A>(
         Ok(stream) => Arc::new(Mutex::new(stream)),
         Err(_) => return,
     };
-    let mut locked = state.lock().unwrap();
+    let mut locked = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let frame = locked.next_frame;
     locked.next_frame = locked.next_frame.saturating_add(1);
     let negotiated_headroom = locked
@@ -362,8 +377,12 @@ fn admit_to_scope<A>(
     match output {
         Ok(output) => {
             if write_line(&writer, &format!("ADMITTED {frame}")).is_err() {
-                let _ = locked.governor.terminate_process_tree(frame);
-                let _ = locked.governor.wait_process(frame);
+                if locked.governor.terminate_process_tree(frame).is_err() {
+                    eprintln!("orditela terminate_process_tree failed");
+                }
+                if locked.governor.wait_process(frame).is_err() {
+                    eprintln!("orditela wait_process failed");
+                }
                 locked.governor.retire_process(frame);
                 return;
             }
@@ -389,10 +408,14 @@ fn admit_to_scope<A>(
             wake.notify();
         }
         Err(error) => {
-            let _ = write_line(
+            if write_line(
                 &writer,
                 &format!("ERROR 0 {}", hex_text(&error.to_string())),
-            );
+            )
+            .is_err()
+            {
+                eprintln!("orditela write_line failed");
+            }
             drop(locked);
             wake.notify();
         }
@@ -432,23 +455,33 @@ fn serve_scope_client<A>(
         Err(_) => return,
     };
     if request.trim_end() == "STATUS" {
-        let locked = state.lock().unwrap();
+        let locked = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let weight = locked
             .clients
             .values()
             .map(|client| client.priority_weight)
             .sum::<u64>();
-        let _ = write_line(
+        if write_line(
             &writer,
             &format!("STATUS {} {weight}", locked.clients.len()),
-        );
+        )
+        .is_err()
+        {
+            eprintln!("orditela write_line failed");
+        }
         return;
     }
     let Some(admission) = decode_admission(request.trim_end()) else {
-        let _ = write_line(
+        if write_line(
             &writer,
             &format!("ERROR 0 {}", hex_text("malformed admission")),
-        );
+        )
+        .is_err()
+        {
+            eprintln!("orditela write_line failed");
+        }
         return;
     };
     admit_to_scope(&state, &wake, admission, stream);
@@ -471,7 +504,9 @@ where
     A: orditela_sandbox::Adapter + orditela_sandbox::HostMemoryProbe,
 {
     let exits = {
-        let mut locked = state.lock().unwrap();
+        let mut locked = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let actions = match locked.governor.control_cycle() {
             Ok(actions) => actions,
             Err(failure) => failure.into_parts().1,
@@ -556,23 +591,33 @@ where
     };
     for mut exit in exits {
         for thread in exit.client.output_threads.drain(..) {
-            let _ = thread.join();
+            if thread.join().is_err() {
+                eprintln!("worker thread panicked");
+            }
         }
         if let Some(error) = exit.cleanup_error {
             let report = format!("orditela-shim: memory control finalization failed: {error}\n");
-            let _ = write_line(
+            if write_line(
                 &exit.client.writer,
                 &format!("STDERR {} {}", exit.frame, hex_text(&report)),
-            );
+            )
+            .is_err()
+            {
+                eprintln!("orditela write_line failed");
+            }
         }
         let (resident, reason) = exit
             .budget
             .map(|(resident, reason)| (resident.to_string(), hex_text(&reason)))
             .unwrap_or_else(|| ("-".to_owned(), "-".to_owned()));
-        let _ = write_line(
+        if write_line(
             &exit.client.writer,
             &format!("EXIT {} {} {resident} {reason}", exit.frame, exit.code),
-        );
+        )
+        .is_err()
+        {
+            eprintln!("orditela write_line failed");
+        }
     }
 }
 
@@ -593,7 +638,9 @@ where
                 break;
             }
             let (has_clients, had_any_admission) = {
-                let locked = state.lock().unwrap();
+                let locked = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (!locked.clients.is_empty(), locked.next_frame != 1)
             };
             if !has_clients {
@@ -605,19 +652,30 @@ where
                     #[cfg(unix)]
                     shutdown_signal.trigger();
                     #[cfg(not(unix))]
-                    let _ = ScopeStream::connect(&socket);
+                    if ScopeStream::connect(&socket).is_err() {
+                        eprintln!("orditela ScopeStream::connect failed");
+                    }
                     break;
                 }
-                let guard = wake.mu.lock().unwrap();
-                let _guard = wake.cv.wait(guard).unwrap();
+                let guard = wake
+                    .mu
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _guard = wake
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 continue;
             }
             collect_scope_exits(&state);
-            let guard = wake.mu.lock().unwrap();
+            let guard = wake
+                .mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (_guard, _) = wake
                 .cv
                 .wait_timeout(guard, Duration::from_millis(50))
-                .unwrap();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let _ = &socket;
     })
@@ -698,7 +756,9 @@ pub fn run_memory_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Err
                 loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
+                            if stream.set_nonblocking(false).is_err() {
+                                eprintln!("orditela set_nonblocking failed");
+                            }
                             pending_admissions.fetch_add(1, Ordering::SeqCst);
                             let guard = PendingAdmission {
                                 count: pending_admissions.clone(),
@@ -722,7 +782,9 @@ pub fn run_memory_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Err
         }
         shutdown.store(true, Ordering::SeqCst);
         wake.notify();
-        let _ = control_handle.join();
+        if control_handle.join().is_err() {
+            eprintln!("worker thread panicked");
+        }
         Ok(())
     }
     #[cfg(windows)]
@@ -753,7 +815,9 @@ pub fn run_memory_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Err
         }
         shutdown.store(true, Ordering::SeqCst);
         wake.notify();
-        let _ = control_handle.join();
+        if control_handle.join().is_err() {
+            eprintln!("worker thread panicked");
+        }
         Ok(())
     }
 }
@@ -770,8 +834,11 @@ fn ensure_scope_daemon(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {
         let socket = endpoint(dir, SCOPE_ID);
-        if socket.exists() {
-            let _ = std::fs::remove_file(&socket);
+        if socket.exists()
+            && let Err(error) = std::fs::remove_file(&socket)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed: {}", error.kind());
         }
     }
     let program = std::env::current_exe()?;

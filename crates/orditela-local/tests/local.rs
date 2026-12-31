@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Public-API integration tests for the local reference host. The crash
 //! fixture re-executes this test binary with `--exact`; it performs the child
 //! side only when `ORDITELA_FIXTURE_DIR` is set by the parent test.
@@ -521,7 +522,7 @@ fn crash_child_half() {
     let mut exec = CrashExec {
         store: ArtifactStore::open(&artifact_dir.join("a.sqlite3")).unwrap(),
     };
-    let _ = host.publish(&permit, &mut exec);
+    host.publish(&permit, &mut exec).unwrap();
     unreachable!("the crashing executor must not return");
 }
 

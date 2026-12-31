@@ -1,4 +1,7 @@
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![cfg(all(
+    feature = "terminal-ipc",
+    any(target_os = "macos", target_os = "linux")
+))]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -179,7 +182,7 @@ fn persistent_uds_ipc_streams_env_inherited_confined_tasks_and_survives_client_r
     assert!(!eval.digest.is_empty());
 
     // Wait for the sleep task or cancel it, then drain cleanly.
-    let _ = client3.cancel_task(&yielded_task.task_id);
+    client3.cancel_task(&yielded_task.task_id).unwrap();
     server.shutdown();
 }
 

@@ -64,6 +64,7 @@ pub enum HostError {
     CapabilityRevoked,
     CapabilityWidening,
     PermissionDenied(&'static str),
+    DefenseRejected { code: String, detail: String },
     InvalidInput(String),
     NotFound(String),
     Conflict(String),
@@ -81,6 +82,9 @@ impl fmt::Display for HostError {
                 f.write_str("derived capability cannot widen parent rights")
             }
             Self::PermissionDenied(why) => write!(f, "permission denied: {why}"),
+            Self::DefenseRejected { code, detail } => {
+                write!(f, "defense rejected execution ({code}): {detail}")
+            }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
@@ -1145,7 +1149,7 @@ impl LocalKernel {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
         }
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
@@ -1174,7 +1178,9 @@ impl LocalKernel {
                 .conn
                 .query_row(
                     "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
-                    params![max_retained_events as i64],
+                    params![i64::try_from(max_retained_events).map_err(|_| {
+                        HostError::InvalidInput("retention exceeds SQLite range".into())
+                    })?],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -1194,7 +1200,7 @@ impl LocalKernel {
         } else {
             0
         };
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
         Ok(deleted)
     }
 
@@ -1202,8 +1208,20 @@ impl LocalKernel {
         &self.home
     }
 
+    /// Install or refresh Line 4 protected `0555` `PATH` defense shims under
+    /// `<home>/defense-shims` delegating to `<defense_exe> <subcommand>`.
+    pub fn install_path_defense_shims(
+        &self,
+        defense_exe: &Path,
+        subcommand: &str,
+    ) -> Result<PathBuf, HostError> {
+        let shim_dir = self.home.join("defense-shims");
+        orditela_defense::install_protected_path_shims(&shim_dir, defense_exe, subcommand)
+            .map_err(|e| HostError::InvalidInput(e.to_string()))
+    }
+
     /// Increment and return the persistent monotonic daemon generation.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(feature = "terminal-ipc", not(windows)))]
     pub(crate) fn bump_generation(&mut self) -> Result<u64, HostError> {
         let current: u64 = self
             .conn
@@ -1319,7 +1337,8 @@ impl LocalKernel {
                 "token_sha256 must not be empty".into(),
             ));
         }
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         self.conn.execute(
             "INSERT INTO revoked_approvals(token_sha256, revoked_at_ms) VALUES(?1, ?2)
              ON CONFLICT(token_sha256) DO NOTHING",
@@ -1408,7 +1427,8 @@ impl LocalKernel {
             [],
             |row| row.get(0),
         )?;
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         self.conn.execute(
             "INSERT INTO tasks(task_id, run_num, domain, spec_json, state, cancel_requested, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
@@ -1473,13 +1493,16 @@ impl LocalKernel {
             }
             other => {
                 let ts = now_unix_ms();
+                let db_ts = i64::try_from(ts)
+                    .map_err(|_| HostError::Storage("timestamp exceeds SQLite range".into()))?;
                 let kind_json =
                     serde_json::to_string(&other).map_err(|e| HostError::Storage(e.to_string()))?;
                 self.conn.execute(
                     "INSERT INTO events(task_id, timestamp_ms, kind_json) VALUES (?1, ?2, ?3)",
-                    params![task_id, ts as i64, &kind_json],
+                    params![task_id, db_ts, &kind_json],
                 )?;
-                let seq = self.conn.last_insert_rowid() as u64;
+                let seq = u64::try_from(self.conn.last_insert_rowid())
+                    .map_err(|_| HostError::Storage("negative event sequence".into()))?;
                 Ok(SupervisionEvent {
                     seq,
                     task_id: task_id.to_owned(),
@@ -1511,11 +1534,12 @@ impl LocalKernel {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))?;
         }
         let offset = file.seek(SeekFrom::End(0))?;
         file.write_all(&bytes)?;
-        let len = bytes.len() as u64;
+        let len = u64::try_from(bytes.len())
+            .map_err(|_| HostError::Storage("output length overflow".into()))?;
         drop(file);
 
         let record = if is_stderr {
@@ -1526,25 +1550,24 @@ impl LocalKernel {
         let kind_json =
             serde_json::to_string(&record).map_err(|e| HostError::Storage(e.to_string()))?;
         let ts = now_unix_ms();
+        let db_ts = i64::try_from(ts)
+            .map_err(|_| HostError::Storage("timestamp exceeds SQLite range".into()))?;
 
         // Decouple bulk output chunks from per-chunk fsync while immediately
         // restoring `synchronous=FULL` for control-plane/effect ledger writes.
-        let _ = self.conn.execute_batch("PRAGMA synchronous=NORMAL;");
+        self.conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         let insert_res = self.conn.execute(
             "INSERT INTO events(task_id, timestamp_ms, kind_json) VALUES (?1, ?2, ?3)",
-            params![task_id, ts as i64, &kind_json],
+            params![task_id, db_ts, &kind_json],
         );
-        let seq = if insert_res.is_ok() {
-            self.conn.last_insert_rowid() as u64
-        } else {
-            0
-        };
-        let _ = self.conn.execute_batch("PRAGMA synchronous=FULL;");
+        self.conn.execute_batch("PRAGMA synchronous=FULL;")?;
         insert_res?;
+        let seq = u64::try_from(self.conn.last_insert_rowid())
+            .map_err(|_| HostError::Storage("negative event sequence".into()))?;
 
         self.output_flushes = self.output_flushes.saturating_add(1);
         if self.output_flushes.is_multiple_of(64) {
-            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
         }
 
         let kind = if is_stderr {
@@ -1568,7 +1591,8 @@ impl LocalKernel {
         exit_code: Option<i32>,
         cow_workspace: Option<&Path>,
     ) -> Result<(), HostError> {
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         let cow_str = cow_workspace.map(|p| p.to_string_lossy().into_owned());
         self.conn.execute(
             "UPDATE tasks
@@ -1656,7 +1680,8 @@ impl LocalKernel {
             ));
         }
 
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         self.conn.execute(
             "INSERT INTO effects(task_id, ordinal, domain, run_num, attempt, state, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, 1, 'in_doubt', ?5)",
@@ -1736,7 +1761,8 @@ impl LocalKernel {
                 "contradictory outcome for already settled effect".into(),
             ));
         }
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         self.conn.execute(
             "UPDATE effects SET state='settled', outcome_b64=?3, updated_at_ms=?4
              WHERE task_id=?1 AND ordinal=?2",
@@ -1828,7 +1854,8 @@ impl LocalKernel {
         let wake_json =
             serde_json::to_string(&wake_wire).map_err(|e| HostError::Storage(e.to_string()))?;
         let cont_b64 = BASE64.encode(&continuation);
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         self.conn.execute(
             "INSERT INTO yield_checkpoints(task_id, reason_json, wake_json, continuation_b64, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1915,7 +1942,8 @@ impl LocalKernel {
         task_id: &str,
     ) -> Result<TaskSnapshot, HostError> {
         let snap = self.task_snapshot(task_id)?;
-        let now = now_unix_ms() as i64;
+        let now = i64::try_from(now_unix_ms())
+            .map_err(|_| HostError::Storage("clock out of range".into()))?;
         let next_state = match snap.state {
             TaskState::Admitted | TaskState::Yielded => TaskState::Stopped,
             other => other,
@@ -1966,11 +1994,13 @@ impl LocalKernel {
         else {
             return Err(HostError::NotFound(format!("task '{task_id}' not found")));
         };
-        let last_seq: u64 = self.conn.query_row(
+        let last_seq: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id=?1",
             params![task_id],
-            |r| r.get::<_, i64>(0),
-        )? as u64;
+            |r| r.get(0),
+        )?;
+        let last_seq = u64::try_from(last_seq)
+            .map_err(|_| HostError::Storage("negative event sequence".into()))?;
         let effect = self.latest_effect_state(task_id)?;
         let yield_checkpoint = self
             .conn
@@ -2003,8 +2033,14 @@ impl LocalKernel {
             task_id: task_id.to_owned(),
             domain,
             state: TaskState::from_str(&state),
-            pid: pid.and_then(|v| u32::try_from(v).ok()),
-            exit_code: exit_code.and_then(|v| i32::try_from(v).ok()),
+            pid: pid
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| HostError::Storage("invalid pid".into()))?,
+            exit_code: exit_code
+                .map(i32::try_from)
+                .transpose()
+                .map_err(|_| HostError::Storage("invalid exit_code".into()))?,
             effect,
             cancel_requested: cancel_requested != 0,
             last_seq,
@@ -2075,7 +2111,10 @@ impl LocalKernel {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<SupervisionEvent>, HostError> {
-        let cap = limit.clamp(1, 1024) as i64;
+        let cap = i64::try_from(limit.clamp(1, 1024))
+            .map_err(|_| HostError::InvalidInput("invalid event limit".into()))?;
+        let after_seq = i64::try_from(after_seq)
+            .map_err(|_| HostError::InvalidInput("cursor exceeds SQLite range".into()))?;
         let rows: Vec<(i64, String, i64, String)> = if let Some(tid) = task_id {
             let mut stmt = self.conn.prepare(
                 "SELECT seq, task_id, timestamp_ms, kind_json
@@ -2083,7 +2122,7 @@ impl LocalKernel {
                  WHERE task_id=?1 AND seq>?2
                  ORDER BY seq ASC LIMIT ?3",
             )?;
-            let mapped = stmt.query_map(params![tid, after_seq as i64, cap], |row| {
+            let mapped = stmt.query_map(params![tid, after_seq, cap], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
@@ -2094,7 +2133,7 @@ impl LocalKernel {
                  WHERE seq>?1
                  ORDER BY seq ASC LIMIT ?2",
             )?;
-            let mapped = stmt.query_map(params![after_seq as i64, cap], |row| {
+            let mapped = stmt.query_map(params![after_seq, cap], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
@@ -2121,9 +2160,11 @@ impl LocalKernel {
                             .map_err(|e| HostError::Storage(e.to_string()))?
                     };
                 Ok(SupervisionEvent {
-                    seq: seq as u64,
+                    seq: u64::try_from(seq)
+                        .map_err(|_| HostError::Storage("negative event seq".into()))?,
                     task_id: tid,
-                    timestamp_ms: ts as u64,
+                    timestamp_ms: u64::try_from(ts)
+                        .map_err(|_| HostError::Storage("negative event ts".into()))?,
                     kind,
                 })
             })
@@ -2145,7 +2186,41 @@ impl LocalKernel {
         let snap = self.admit_task_unchecked(spec.clone())?;
         let task_id = snap.task_id.clone();
 
-        let spawned = spawn_supervised_process(&self.home, &task_id, &spec, None)?;
+        let spawned = match spawn_supervised_process(&self.home, &task_id, &spec, None) {
+            Ok(proc) => proc,
+            Err(err) => {
+                if self
+                    .update_task_runtime(&task_id, TaskState::Failed, None, None, None)
+                    .is_err()
+                {
+                    eprintln!("orditela: update_task_runtime failed on spawn rejection");
+                }
+                if self
+                    .append_event(
+                        &task_id,
+                        SupervisionEventKind::Stderr {
+                            bytes: err.to_string().into_bytes(),
+                        },
+                    )
+                    .is_err()
+                {
+                    eprintln!("orditela: append stderr event failed on spawn rejection");
+                }
+                if self
+                    .append_event(
+                        &task_id,
+                        SupervisionEventKind::Exited {
+                            code: None,
+                            state: TaskState::Failed,
+                        },
+                    )
+                    .is_err()
+                {
+                    eprintln!("orditela: append exited event failed on spawn rejection");
+                }
+                return Err(err);
+            }
+        };
         let pid = spawned.pid();
         let has_cow = spawned.cow_workspace().is_some();
         self.update_task_runtime(
@@ -2172,12 +2247,15 @@ impl LocalKernel {
         if has_cow
             && spec.metadata.get("orditela.cow.retain").map(String::as_str) != Some("true")
             && let Ok(mut store) = LayerStore::open(&self.home)
+            && store
+                .finish_workspace(
+                    &task_id,
+                    final_state == TaskState::Completed,
+                    GcPolicy::default(),
+                )
+                .is_err()
         {
-            let _ = store.finish_workspace(
-                &task_id,
-                final_state == TaskState::Completed,
-                GcPolicy::default(),
-            );
+            eprintln!("orditela: finish_workspace failed");
         }
         self.update_task_runtime(&task_id, final_state, Some(pid), status_code, None)?;
         self.append_event(
@@ -2201,17 +2279,18 @@ fn read_output_log_slice(
     if len == 0 {
         return Ok(Vec::new());
     }
-    let file = match cache.get_mut(task_id) {
-        Some(f) => f,
-        None => {
-            let path = task_output_log_path(home, task_id);
-            let opened = File::open(&path)?;
-            cache.insert(task_id.to_owned(), opened);
-            cache.get_mut(task_id).expect("just inserted")
+    let file = match cache.entry(task_id.to_owned()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(File::open(task_output_log_path(home, task_id))?)
         }
     };
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+    let mut buf = vec![
+        0u8;
+        usize::try_from(len)
+            .map_err(|_| HostError::Storage("invalid output length".into()))?
+    ];
     file.read_exact(&mut buf)?;
     Ok(buf)
 }
@@ -2265,7 +2344,7 @@ impl SpawnedProcess {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(feature = "terminal-ipc", not(windows)))]
     pub(crate) fn try_wait_exit_code(&mut self) -> io::Result<Option<Option<i32>>> {
         match self {
             Self::Direct { child, .. } => Ok(child.try_wait()?.map(|s| s.code())),
@@ -2273,14 +2352,18 @@ impl SpawnedProcess {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(feature = "terminal-ipc", not(windows)))]
     pub(crate) fn kill_tree(&mut self) {
         match self {
             Self::Direct { child, .. } => {
-                let _ = child.kill();
+                if child.kill().is_err() {
+                    eprintln!("orditela: kill failed");
+                }
             }
             Self::Confined { confined, .. } => {
-                let _ = confined.kill();
+                if confined.kill().is_err() {
+                    eprintln!("orditela: kill failed");
+                }
             }
         }
     }
@@ -2289,14 +2372,18 @@ impl SpawnedProcess {
         let out_handle = self.take_stdout().map(|mut pipe| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                if pipe.read_to_end(&mut buf).is_err() {
+                    eprintln!("orditela: read_to_end failed");
+                }
                 buf
             })
         });
         let err_handle = self.take_stderr().map(|mut pipe| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                if pipe.read_to_end(&mut buf).is_err() {
+                    eprintln!("orditela: read_to_end failed");
+                }
                 buf
             })
         });
@@ -2399,6 +2486,40 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
     caller_env: Option<&[(String, String)]>,
     extra_writable_roots: &[PathBuf],
 ) -> Result<SpawnedProcess, HostError> {
+    // Mandatory binary-immutable runtime execution defense gate:
+    // High-risk rules ALWAYS run unconditionally and cannot be disabled by
+    // features, metadata, `enabled: false`, or `allowed_overrides`.
+    let require_trash = spec
+        .metadata
+        .get("orditela.defense.require_trash")
+        .is_some_and(|v| v == "true");
+    let spawn_policy = orditela_defense::CommandDefensePolicy {
+        enabled: require_trash,
+        require_trash_for_deletes: require_trash,
+        ..orditela_defense::CommandDefensePolicy::default()
+    };
+    let defense_verdict =
+        orditela_defense::evaluate_process_spawn(&spawn_policy, &spec.program, &spec.args);
+    if defense_verdict.is_blocked() {
+        return Err(HostError::DefenseRejected {
+            code: defense_verdict
+                .quarantine_error_code()
+                .unwrap_or_else(|| "defense_rejected".to_owned()),
+            detail: defense_verdict
+                .summary_message()
+                .unwrap_or_else(|| "blocked by Orditela runtime defense".to_owned()),
+        });
+    }
+
+    let active_shim_dir: Option<PathBuf> = spec
+        .metadata
+        .get("orditela.defense.shim_dir")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let candidate = home.join("defense-shims");
+            candidate.is_dir().then_some(candidate)
+        });
+
     let mut all_extra_roots: Vec<PathBuf> = extra_writable_roots.to_vec();
     let mut cow_build_cache: Option<PathBuf> = None;
     let (cow_workspace, confined_target): (Option<PathBuf>, Option<(PathBuf, bool, bool)>) =
@@ -2439,7 +2560,13 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
         command.current_dir(cow);
     }
 
-    let (scrub_env, domain_env) = match &spec.env_policy {
+    let caller_path_override = caller_env.and_then(|vars| {
+        vars.iter()
+            .rfind(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+    });
+
+    let (scrub_env, mut domain_env) = match &spec.env_policy {
         EnvPolicy::Inherit => {
             // Preserve the caller's full real user environment (including any
             // variables forwarded across IPC from the submitting client).
@@ -2481,6 +2608,29 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
             (true, vars.clone())
         }
     };
+
+    if let Some(shim_dir) = &active_shim_dir {
+        let base_path_os = domain_env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| caller_path_override.map(std::ffi::OsString::from))
+            .or_else(|| std::env::var_os("PATH"));
+        let shimmed_path =
+            orditela_defense::prepend_shim_dir_to_path(shim_dir, base_path_os.as_deref())
+                .to_string_lossy()
+                .into_owned();
+        let shim_dir_str = shim_dir.to_string_lossy().into_owned();
+        command.env("PATH", &shimmed_path);
+        command.env(
+            orditela_defense::ORDITELA_DEFENSE_SHIM_DIR_ENV,
+            &shim_dir_str,
+        );
+        domain_env.insert("PATH".to_owned(), shimmed_path);
+        domain_env.insert(
+            orditela_defense::ORDITELA_DEFENSE_SHIM_DIR_ENV.to_owned(),
+            shim_dir_str,
+        );
+    }
 
     let resources = spec
         .memory_limits
@@ -2547,5 +2697,32 @@ pub(crate) fn spawn_supervised_process_with_extra_roots(
             child,
             cow_workspace,
         })
+    }
+}
+
+#[cfg(test)]
+mod event_range_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_event_timestamps_and_cursors_are_explicit() {
+        let home = tempfile::tempdir().unwrap();
+        let kernel = LocalKernel::open(home.path()).unwrap();
+        let json = serde_json::to_string(&SupervisionEventKind::ProcessSpawned { pid: 1 }).unwrap();
+        kernel
+            .conn
+            .execute(
+                "INSERT INTO events(task_id,timestamp_ms,kind_json) VALUES ('test', -1, ?1)",
+                [json],
+            )
+            .unwrap();
+        assert!(matches!(
+            kernel.events_since(None, 0, 10),
+            Err(HostError::Storage(_))
+        ));
+        assert!(matches!(
+            kernel.events_since(Some("test"), u64::MAX, 10),
+            Err(HostError::InvalidInput(_))
+        ));
     }
 }

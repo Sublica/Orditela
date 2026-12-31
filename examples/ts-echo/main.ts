@@ -12,7 +12,7 @@ import {
   settle,
 } from "../../sdk/typescript/orditela.ts";
 
-const bridgePath = process.env.ORDITELA_BRIDGE;
+const bridgePath = process.env["ORDITELA_BRIDGE"];
 if (!bridgePath) {
   console.error("ts-echo: ORDITELA_BRIDGE is not set");
   process.exit(1);

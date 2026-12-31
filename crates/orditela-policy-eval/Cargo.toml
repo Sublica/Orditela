@@ -1,13 +1,17 @@
 [package]
 name = "orditela-policy-eval"
+description = "Deterministic bounded evaluator for admitted Orditela policy graphs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-orditela-policy-ir = { path = "../orditela-policy-ir" }
+orditela-policy-ir = { version = "0.1.1", path = "../orditela-policy-ir" }
+
+[lints]
+workspace = true

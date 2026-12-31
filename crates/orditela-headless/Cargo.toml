@@ -1,15 +1,19 @@
 [package]
 name = "orditela-headless"
+description = "Append-only headless JSON-lines host runtime for Orditela."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [dependencies]
-orditela-core = { path = "../orditela-core" }
-orditela-sdk = { path = "../orditela-sdk" }
+orditela-core = { version = "0.1.1", path = "../orditela-core" }
+orditela-sdk = { version = "0.1.1", path = "../orditela-sdk" }
 
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3.27"
+
+[lints]
+workspace = true

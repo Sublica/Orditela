@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! End-to-end coverage of the App Shell: manifest admission, the
 //! trace/redaction/steer/ceiling stack, the ADP inspection socket,
 //! deterministic replay, and reproducible bundle packaging.
@@ -405,8 +406,12 @@ mod adp {
                 Ok(()) => {
                     let socket = scratch.join("probe.sock");
                     let available = probe(&socket);
-                    let _ = std::fs::remove_file(&socket);
-                    let _ = std::fs::remove_dir(&scratch);
+                    if let Err(error) = std::fs::remove_file(&socket)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!("cleanup failed: {}", error.kind());
+                    }
+                    std::fs::remove_dir(&scratch).unwrap();
                     return available;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
