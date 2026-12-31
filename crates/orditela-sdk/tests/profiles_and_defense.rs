@@ -135,8 +135,11 @@ async fn core_runner_integrates_layerfs_real_env_and_4_layer_defense() {
         env_overrides: [
             ("ORDITELA_STRIP".into(), "hidden".into()),
             ("MARK".into(), "ok".into()),
+            ("CARGO_TARGET_DIR".into(), "missing-target".into()),
+            ("TMPDIR".into(), "missing-tmp".into()),
         ]
         .into(),
+        build_cache_dir: Some(temp.path().join("missing-cache")),
         ..Default::default()
     };
     assert!(matches!(
@@ -151,6 +154,43 @@ async fn core_runner_integrates_layerfs_real_env_and_4_layer_defense() {
     let result=runner.execute_in_slot(&overlay,"/bin/sh",&["-c".into(),r#"test -n "$HOME" && test -z "$ORDITELA_STRIP" && test "$MARK" = ok && test -d "$TMPDIR" && test -d "$CARGO_TARGET_DIR" && cat README.md"#.into()],&options).unwrap();
     assert!(result.status.success());
     assert_eq!(result.stdout, b"clean source\n");
+    let candidate = || virtual_agent::serve::ResolvedCandidate {
+        agent: awp::VirtualAgent::new(
+            awp::Profile::default(),
+            vec![
+                a4aa_dialects::card("codex")
+                    .unwrap()
+                    .spec_inheriting_host_env(),
+            ],
+        ),
+        custody: virtual_agent::serve::Custody {
+            selector: "test".into(),
+            profile: "test".into(),
+            spec_hash: String::new(),
+            registry_hash: String::new(),
+            va_version: "test",
+        },
+    };
+    for (opts, expected) in [
+        (&options, options.build_cache_dir.as_deref().unwrap()),
+        (&options.for_slot(&overlay), overlay.build_cache_dir()),
+    ] {
+        let (agent, _, _) = runner.prepare_candidate(candidate(), opts);
+        let (a4aa::EnvPolicy::InheritAll { set } | a4aa::EnvPolicy::Sanitized { set, .. }) =
+            &agent.spec().command.env;
+        assert!(
+            matches!(set.get("CARGO_TARGET_DIR"),Some(a4aa::EnvValue::Literal(path)) if std::path::Path::new(path) == expected)
+        );
+        let out = runner
+            .execute_command(
+                "/bin/sh",
+                &["-c".into(), r#"printf %s "$CARGO_TARGET_DIR""#.into()],
+                overlay.work_dir(),
+                opts,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, expected.as_os_str().as_encoded_bytes());
+    }
     runner.release_overlay_slot(overlay).unwrap();
     assert_eq!(std::fs::read_dir(&source_repo).unwrap().count(), 1);
 
@@ -419,4 +459,50 @@ fn find_orditela_defense_binary() -> std::io::Result<PathBuf> {
     Err(std::io::Error::other(
         "orditela-defense binary missing after cargo build",
     ))
+}
+
+#[cfg(all(feature = "core-runner", unix))]
+#[test]
+fn custody_verification_is_read_only_and_rejects_all_symlink_inputs() {
+    use orditela_sdk::runner::{
+        SealHealthState, inspect_virtual_agent_custody, verify_virtual_agent_seal,
+    };
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let check = |state| {
+        assert_eq!(inspect_virtual_agent_custody(root).seal_state, state);
+        assert_eq!(
+            verify_virtual_agent_seal(root).is_ok(),
+            state == SealHealthState::Verified
+        );
+    };
+    check(SealHealthState::NotInitialized);
+    let store = virtual_agent::Store::open(root).unwrap();
+    check(SealHealthState::Verified);
+    fs::write(root.join("baseline.json"), b"{}").unwrap();
+    check(SealHealthState::Mismatch);
+    store.seal("test").unwrap();
+    check(SealHealthState::Verified);
+    for name in [
+        "registry.json",
+        "registry.seal.json",
+        "registry.sealed.json",
+        "baseline.json",
+    ] {
+        let file = root.join(name);
+        let saved = root.join("original");
+        fs::rename(&file, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &file).unwrap();
+        check(SealHealthState::Corrupt);
+        fs::rename(saved, file).unwrap();
+    }
+    check(SealHealthState::Verified);
+    fs::write(root.join("registry.json"), b"{} ").unwrap();
+    check(SealHealthState::Mismatch);
+    assert_eq!(fs::read(root.join("registry.json")).unwrap(), b"{} ");
+    fs::write(root.join("registry.seal.json"), b"{").unwrap();
+    check(SealHealthState::Corrupt);
+    fs::remove_file(root.join("registry.seal.json")).unwrap();
+    check(SealHealthState::Unsealed);
 }

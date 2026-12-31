@@ -222,8 +222,8 @@ impl LayerStore {
         }
         Ok(())
     }
-    /// External objects that predate ingestion belong to the pool owner.
-    /// Coordinate leases before sweeping objects published by this index.
+    /// In a shared pool, retire only this index's unpinned registrations.
+    /// Byte and removal counters always describe physical storage.
     pub fn gc_cas_generational(
         &mut self,
         keep_window: Duration,
@@ -245,15 +245,28 @@ impl LayerStore {
                 self.mark_tree(&hash?, &mut seen, &mut pinned)?;
             }
         }
-        let owned = if self.is_external() {
-            let mut stmt = tx.prepare("SELECT digest FROM shared_objects WHERE pool=?")?;
-            Some(
-                stmt.query_map([utf8(&self.cas_root)?], |r| r.get::<_, String>(0))?
-                    .collect::<Result<BTreeSet<_>, _>>()?,
-            )
-        } else {
-            None
-        };
+        if self.pool == Pool::Shared {
+            let pool = utf8(&self.cas_root)?;
+            let registered = tx
+                .prepare("SELECT digest FROM shared_objects WHERE pool=?")?
+                .query_map([pool], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for digest in registered {
+                if !pinned.contains(&digest) {
+                    tx.execute(
+                        "DELETE FROM shared_objects WHERE pool=? AND digest=?",
+                        params![pool, digest],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            for file in self.blobs()? {
+                stats.bytes_before += file.symlink_metadata()?.len();
+                stats.protected_blobs += 1;
+            }
+            stats.bytes_after = stats.bytes_before;
+            return Ok(stats);
+        }
         let now = SystemTime::now();
         let mut files = Vec::new();
         for file in self.blobs()? {
@@ -263,7 +276,7 @@ impl LayerStore {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or_else(|| io::Error::other("invalid blob path"))?;
-            if pinned.contains(digest) || owned.as_ref().is_some_and(|set| !set.contains(digest)) {
+            if pinned.contains(digest) {
                 stats.protected_blobs += 1;
             } else {
                 files.push((m.modified()?, file, m.len()));
@@ -278,15 +291,6 @@ impl LayerStore {
                 break;
             }
             fs::remove_file(&path)?;
-            if owned.is_some() {
-                tx.execute(
-                    "DELETE FROM shared_objects WHERE pool=? AND digest=?",
-                    params![
-                        utf8(&self.cas_root)?,
-                        path.file_name().and_then(|s| s.to_str())
-                    ],
-                )?;
-            }
             stats.bytes_after -= size;
             stats.removed_blobs += 1;
         }

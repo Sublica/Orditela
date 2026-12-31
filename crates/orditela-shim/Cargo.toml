@@ -8,10 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-orditela-core = { version = "0.2.0", path = "../orditela-core" }
-orditela-sandbox = { version = "0.2.0", path = "../orditela-sandbox" }
-orditela-sdk = { version = "0.2.0", path = "../orditela-sdk" }
-orditela-shell = { version = "0.2.0", path = "../orditela-shell" }
+orditela-core = { version = "0.2.1", path = "../orditela-core" }
+orditela-sandbox = { version = "0.2.1", path = "../orditela-sandbox" }
+orditela-sdk = { version = "0.2.1", path = "../orditela-sdk" }
+orditela-shell = { version = "0.2.1", path = "../orditela-shell" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["event", "pipe"] }

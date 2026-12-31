@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-orditela-core = { version = "0.2.0", path = "../orditela-core" }
-orditela-sdk = { version = "0.2.0", path = "../orditela-sdk" }
+orditela-core = { version = "0.2.1", path = "../orditela-core" }
+orditela-sdk = { version = "0.2.1", path = "../orditela-sdk" }
 
 [dev-dependencies]
 serde_json = "1"

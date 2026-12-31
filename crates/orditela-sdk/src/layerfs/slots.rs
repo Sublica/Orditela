@@ -24,6 +24,17 @@ pub struct OverlaySlotLease {
     base_tree_hash: String,
     current_tree_hash: Option<String>,
 }
+/// Explicit build directories take precedence over caller-provided variables.
+pub(crate) fn build_env_overrides(
+    mut vars: BTreeMap<String, String>,
+    target: Option<&Path>,
+) -> BTreeMap<String, String> {
+    if let Some(target) = target {
+        vars.insert("CARGO_TARGET_DIR".into(), target.display().to_string());
+    }
+    vars
+}
+
 impl OverlaySlotLease {
     pub fn workspace_key(&self) -> &str {
         &self.workspace_key
@@ -58,10 +69,6 @@ impl OverlaySlotLease {
     }
     pub fn build_env_overrides(&self, enable_sccache: bool) -> BTreeMap<String, String> {
         let mut vars = BTreeMap::from([
-            (
-                "CARGO_TARGET_DIR".into(),
-                self.build_cache_dir.display().to_string(),
-            ),
             ("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()),
             ("CARGO_PROFILE_TEST_DEBUG".into(), "line-tables-only".into()),
         ]);
@@ -80,7 +87,7 @@ impl OverlaySlotLease {
                 self.work_dir.display().to_string(),
             );
         }
-        vars
+        build_env_overrides(vars, Some(&self.build_cache_dir))
     }
     pub fn link_readonly_host_dependencies(&self, writes: &[String]) -> io::Result<Vec<String>> {
         link_readonly_host_dependencies(&self.work_dir, &self.source_root, writes)

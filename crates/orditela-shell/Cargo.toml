@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-orditela-core = { version = "0.2.0", path = "../orditela-core" }
-orditela-sandbox = { version = "0.2.0", path = "../orditela-sandbox" }
+orditela-core = { version = "0.2.1", path = "../orditela-core" }
+orditela-sandbox = { version = "0.2.1", path = "../orditela-sandbox" }
 
 [dev-dependencies]
 tempfile = "3.27"

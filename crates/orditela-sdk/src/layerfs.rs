@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod gc;
 mod merge;
+mod migration;
 mod slots;
 pub use gc::*;
 pub use merge::*;
@@ -85,14 +86,13 @@ pub fn hash_bytes_blake3(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 pub fn workspace_key_for(root: &Path) -> String {
-    hash_bytes_blake3(
-        canonicalize_clean_or_self(root)
-            .as_os_str()
-            .as_encoded_bytes(),
-    )
-    .chars()
-    .take(24)
-    .collect()
+    canonical_workspace_key(&canonicalize_clean_or_self(root))
+}
+fn canonical_workspace_key(root: &Path) -> String {
+    hash_bytes_blake3(root.as_os_str().as_encoded_bytes())
+        .chars()
+        .take(24)
+        .collect()
 }
 fn valid_digest(value: &str) -> bool {
     value.len() == 64
@@ -218,16 +218,6 @@ pub struct LayerCommit {
 }
 
 const SCHEMA: &str = "
-DROP TABLE IF EXISTS commit_entries;
-DROP TABLE IF EXISTS workspaces;
-DROP TABLE IF EXISTS branches;
-DROP TABLE IF EXISTS overlay_slots;
-DROP TABLE IF EXISTS ops;
-DROP TABLE IF EXISTS cas_leases;
-DROP TABLE IF EXISTS commits;
-DROP TABLE IF EXISTS trees;
-DROP TABLE IF EXISTS shared_objects;
-DROP TABLE IF EXISTS tree_times;
 CREATE TABLE tree_times(id TEXT PRIMARY KEY, stamps TEXT NOT NULL);
 CREATE TABLE shared_objects(pool TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(pool,digest));
 CREATE TABLE trees(tree_hash TEXT PRIMARY KEY,entries_json TEXT NOT NULL,file_count INTEGER NOT NULL,total_bytes INTEGER NOT NULL,created_at_ms INTEGER NOT NULL);
@@ -240,38 +230,52 @@ CREATE INDEX ops_workspace ON ops(workspace_key);
 CREATE TABLE cas_leases(lease_id TEXT PRIMARY KEY,tree_hash TEXT NOT NULL,created_at_ms INTEGER NOT NULL);
 ";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    Private,
+    Shared,
+}
+
 pub struct LayerStore {
+    pool: Pool,
     home: PathBuf,
     cas_root: PathBuf,
     conn: Connection,
 }
 impl LayerStore {
     pub fn open(home: impl AsRef<Path>) -> Result<Self, HostError> {
-        Self::open_with_cas_root(&home, home.as_ref().join("layers/cas"))
+        Self::open_pool(home.as_ref(), None)
     }
+    /// A supplied pool is always shared, even when its path aliases the default CAS.
+    /// Only the pool owner may physically collect its blobs.
     pub fn open_with_cas_root(
         home: impl AsRef<Path>,
         external_blobs_dir: impl AsRef<Path>,
     ) -> Result<Self, HostError> {
-        let home = ensure_private_dir(home.as_ref())?;
+        Self::open_pool(home.as_ref(), Some(external_blobs_dir.as_ref()))
+    }
+
+    fn open_pool(home: &Path, external: Option<&Path>) -> Result<Self, HostError> {
+        let home = ensure_private_dir(home)?;
         let layers = ensure_private_dir(&home.join("layers"))?;
-        let mut conn = Connection::open(layers.join("index.sqlite"))?;
+        let conn = Connection::open(layers.join("index.sqlite"))?;
         conn.busy_timeout(Duration::from_secs(30))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != LAYERFS_SCHEMA_VERSION {
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", LAYERFS_SCHEMA_VERSION)?;
-        }
-        tx.commit()?;
-        fs::create_dir_all(external_blobs_dir.as_ref())?;
-        let cas_root = canonicalize_clean(external_blobs_dir.as_ref())?;
-        Ok(Self {
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        let private = layers.join("cas");
+        let root = external.unwrap_or(&private);
+        let mut store = Self {
             home,
-            cas_root,
+            cas_root: root.to_owned(),
+            pool: if external.is_some() {
+                Pool::Shared
+            } else {
+                Pool::Private
+            },
             conn,
-        })
+        };
+        store.initialize()?;
+        store.conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        Ok(store)
     }
     pub fn home(&self) -> &Path {
         &self.home
@@ -296,9 +300,6 @@ impl LayerStore {
     pub fn cas_object_count(&self) -> io::Result<usize> {
         Ok(self.blobs()?.len())
     }
-    fn is_external(&self) -> bool {
-        self.cas_root != self.home.join("layers/cas")
-    }
     fn store(&self, source: impl Read) -> io::Result<(String, u64)> {
         let tmp = self.cas_root.join("tmp");
         fs::create_dir_all(&tmp)?;
@@ -312,7 +313,7 @@ impl LayerStore {
             )?;
             staged.as_file().sync_data()?;
             fs::rename(staged.path(), dest)?;
-            if self.is_external() {
+            if self.pool == Pool::Shared {
                 self.conn
                     .execute(
                         "INSERT OR IGNORE INTO shared_objects VALUES(?,?)",
@@ -392,8 +393,12 @@ impl LayerStore {
             } else {
                 (1, entry.size)
             };
-            count += n;
-            bytes += b;
+            count = count
+                .checked_add(n)
+                .ok_or_else(|| HostError::InvalidState("tree file count overflow".into()))?;
+            bytes = bytes
+                .checked_add(b)
+                .ok_or_else(|| HostError::InvalidState("tree size overflow".into()))?;
         }
         let hash = hash.finalize().to_hex().to_string();
         let json = serde_json::to_string(&entries.values().collect::<Vec<_>>())
@@ -537,13 +542,14 @@ impl LayerStore {
         source_root: &Path,
         message: &str,
     ) -> Result<LayerCommit, HostError> {
-        let key = workspace_key_for(source_root);
+        let canonical = canonicalize_clean(source_root)?;
+        let key = canonical_workspace_key(&canonical);
         let prev: Option<(String, String)> = self
             .conn
             .query_row(
                 "SELECT commit_id,root_tree_hash FROM commits
-             WHERE workspace_key=? ORDER BY rowid DESC LIMIT 1",
-                [&key],
+             WHERE workspace_key IN (?1,?2) ORDER BY rowid DESC LIMIT 1",
+                params![key, migration::flat_workspace_key(&canonical)],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;

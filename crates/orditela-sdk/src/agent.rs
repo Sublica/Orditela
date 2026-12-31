@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{future::Future, io, path::Path};
 use tokio::sync::mpsc;
 
-pub use context::query;
+pub use context::{RecoveryError, query, recover_receipt};
 
 pub struct Launch {
     pub binding: Value,

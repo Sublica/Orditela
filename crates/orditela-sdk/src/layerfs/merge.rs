@@ -196,6 +196,18 @@ fn operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
         created_at_ms: read_count(r, 6)?,
     })
 }
+// A concurrent spawn can retain a duplicate descriptor until exec. Closing
+// our descriptor alone would keep the next promotion or undo locked out.
+struct LiveLock(File);
+
+impl Drop for LiveLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            eprintln!("orditela: releasing live workspace lock failed: {error}");
+        }
+    }
+}
+
 impl LayerStore {
     pub fn merge_trees_three_way(
         &mut self,
@@ -366,7 +378,7 @@ impl LayerStore {
     fn receipt(&self, r: &ConflictReceipt) -> io::Result<String> {
         self.store_bytes(&serde_json::to_vec(r).map_err(io::Error::other)?)
     }
-    fn live_lock(&self, root: &Path) -> Result<File, HostError> {
+    fn live_lock(&self, root: &Path) -> Result<LiveLock, HostError> {
         let lock = File::options()
             .read(true)
             .write(true)
@@ -380,7 +392,7 @@ impl LayerStore {
         if !try_lock(&lock)? {
             return Err(HostError::Conflict("live workspace is busy".into()));
         }
-        Ok(lock)
+        Ok(LiveLock(lock))
     }
     pub fn promote_slot_to_live<F>(
         &mut self,
@@ -502,4 +514,26 @@ impl LayerStore {
             merged_tree_hash: result.merged_tree_hash,
         })
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn live_lock_ends_with_the_operation_even_with_a_duplicate_descriptor() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = LayerStore::open(home.path()).unwrap();
+    let guard = store.live_lock(root.path()).unwrap();
+    let duplicate = guard.0.try_clone().unwrap();
+    assert!(matches!(
+        store.live_lock(root.path()),
+        Err(HostError::Conflict(_))
+    ));
+    drop(guard);
+    let next = store.live_lock(root.path()).unwrap();
+    drop(duplicate);
+    assert!(matches!(
+        store.live_lock(root.path()),
+        Err(HostError::Conflict(_))
+    ));
+    drop(next);
 }

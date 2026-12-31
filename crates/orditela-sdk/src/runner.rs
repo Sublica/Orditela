@@ -120,178 +120,71 @@ pub struct VirtualCustodyReceipt {
     pub va_version: String,
 }
 
-/// Verify `Virtual-Agent`'s `registry.seal.json`, `registry.sealed.json`, and
-/// `baseline.json` before executing an Agent session. Fails closed on missing,
-/// unsealed, corrupt, or tampered registries.
+fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => std::fs::read(path).map(Some),
+        Ok(_) => Err(Error::new(ErrorKind::InvalidData, "unsafe custody file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Check one read-only snapshot. Only a verified registry may be used for execution.
 pub fn verify_virtual_agent_seal(va_home: &Path) -> Result<VirtualAgentSealHealth, RunnerError> {
-    let reg_path = va_home.join("registry.json");
-    let seal_path = va_home.join("registry.seal.json");
-    let sealed_copy_path = va_home.join("registry.sealed.json");
-    let baseline_path = va_home.join("baseline.json");
-
-    if std::fs::symlink_metadata(&reg_path)
-        .map(|m| m.file_type().is_symlink() || !m.is_file())
-        .unwrap_or(true)
-    {
-        return Err(RunnerError::SealFailed {
-            code: "virtual_agent_store_missing",
-            detail: "Virtual-Agent registry.json is absent or unsafe.".into(),
-        });
-    }
-    if std::fs::symlink_metadata(&seal_path)
-        .map(|m| m.file_type().is_symlink() || !m.is_file())
-        .unwrap_or(true)
-    {
-        return Err(RunnerError::SealFailed {
-            code: "virtual_agent_seal_missing",
-            detail: "Virtual-Agent registry.seal.json is absent; refusing unsealed execution."
-                .into(),
-        });
-    }
-
-    let seal_raw = std::fs::read_to_string(&seal_path).map_err(|e| RunnerError::SealFailed {
-        code: "virtual_agent_seal_corrupt",
-        detail: format!("Could not read registry.seal.json: {e}"),
-    })?;
-    let meta: Value = serde_json::from_str(&seal_raw).map_err(|e| RunnerError::SealFailed {
-        code: "virtual_agent_seal_corrupt",
-        detail: format!("registry.seal.json is malformed JSON: {e}"),
-    })?;
-    let sealed_hash = meta
-        .get("hash")
-        .and_then(Value::as_str)
-        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| RunnerError::SealFailed {
-            code: "virtual_agent_seal_corrupt",
-            detail: "registry.seal.json carries an invalid FNV-1a hash.".into(),
-        })?;
-
-    let live_bytes = std::fs::read(&reg_path).map_err(|e| RunnerError::SealFailed {
-        code: "virtual_agent_store_error",
-        detail: format!("Could not read registry.json: {e}"),
-    })?;
-    let sealed_copy_ok = std::fs::read(&sealed_copy_path)
-        .map(|copy| fnv1a_64_hex(&copy) == sealed_hash)
-        .unwrap_or(false);
-    let baseline_ok = match meta.get("baseline_hash") {
-        None => true,
-        Some(Value::Null) => !baseline_path.exists(),
-        Some(Value::String(want)) => std::fs::read(&baseline_path)
-            .map(|b| &fnv1a_64_hex(&b) == want)
-            .unwrap_or(false),
-        Some(_) => false,
-    };
-
-    if !sealed_copy_ok || fnv1a_64_hex(&live_bytes) != sealed_hash || !baseline_ok {
-        if let Ok(Some(store)) = virtual_agent::Store::open_if_present(va_home)
-            && let Err(err) = store.load()
-        {
-            eprintln!("orditela: virtual-agent seal rollback warning: {err}");
+    let summary = inspect_virtual_agent_custody(va_home);
+    let code = match summary.seal_state {
+        SealHealthState::Verified => {
+            return Ok(VirtualAgentSealHealth {
+                state: summary.seal_state,
+                hash: summary.seal_hash.ok_or_else(|| RunnerError::SealFailed {
+                    code: "virtual_agent_seal_corrupt",
+                    detail: "Missing registry seal hash".into(),
+                })?,
+                op: summary.last_op,
+                ts_ms: summary.sealed_at_ms,
+            });
         }
-        return Err(RunnerError::SealFailed {
-            code: "virtual_agent_seal_mismatch",
-            detail: "Virtual-Agent registry seal mismatch detected; refusing execution.".into(),
-        });
-    }
-
-    Ok(VirtualAgentSealHealth {
-        state: SealHealthState::Verified,
-        hash: sealed_hash.to_owned(),
-        op: meta.get("op").and_then(Value::as_str).map(str::to_owned),
-        ts_ms: meta.get("ts_ms").and_then(Value::as_u64),
+        SealHealthState::Mismatch => "virtual_agent_seal_mismatch",
+        SealHealthState::NotInitialized => "virtual_agent_store_missing",
+        SealHealthState::Unsealed => "virtual_agent_seal_missing",
+        SealHealthState::Corrupt => "virtual_agent_seal_corrupt",
+    };
+    Err(RunnerError::SealFailed {
+        code,
+        detail: format!(
+            "Virtual-Agent custody is {:?}; refusing execution",
+            summary.seal_state
+        ),
     })
 }
 
-/// Purely read-only inspection of a `Virtual-Agent` custody home.
+/// Neither inspection nor verification opens the self-healing Virtual-Agent store.
 #[must_use]
 pub fn inspect_virtual_agent_custody(va_home: &Path) -> VirtualAgentCustodySummary {
-    let reg_path = va_home.join("registry.json");
-    let seal_path = va_home.join("registry.seal.json");
-    let sealed_copy_path = va_home.join("registry.sealed.json");
-    let baseline_path = va_home.join("baseline.json");
-
-    if !reg_path.is_file() {
-        return VirtualAgentCustodySummary {
-            va_home: va_home.to_path_buf(),
-            seal_state: SealHealthState::NotInitialized,
-            seal_hash: None,
-            last_op: None,
-            sealed_at_ms: None,
-            agent_count: 0,
-            profile_count: 0,
-            binding_count: 0,
-            bindings: Vec::new(),
-            profiles: Vec::new(),
-        };
-    }
-
-    let (mut seal_state, mut seal_hash, mut last_op, mut sealed_at_ms) = if !seal_path.is_file() {
-        (SealHealthState::Unsealed, None, None, None)
-    } else {
-        match std::fs::read_to_string(&seal_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        {
-            None => (SealHealthState::Corrupt, None, None, None),
-            Some(meta) => {
-                let hash = meta
-                    .get("hash")
-                    .and_then(Value::as_str)
-                    .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_owned);
-                let op = meta.get("op").and_then(Value::as_str).map(str::to_owned);
-                let ts = meta.get("ts_ms").and_then(Value::as_u64);
-                match &hash {
-                    None => (SealHealthState::Corrupt, None, op, ts),
-                    Some(want) => {
-                        let live_ok = std::fs::read(&reg_path)
-                            .map(|b| &fnv1a_64_hex(&b) == want)
-                            .unwrap_or(false);
-                        let copy_ok = std::fs::read(&sealed_copy_path)
-                            .map(|b| &fnv1a_64_hex(&b) == want)
-                            .unwrap_or(false);
-                        let baseline_ok = match meta.get("baseline_hash") {
-                            None => true,
-                            Some(Value::Null) => !baseline_path.exists(),
-                            Some(Value::String(bh)) => std::fs::read(&baseline_path)
-                                .map(|b| &fnv1a_64_hex(&b) == bh)
-                                .unwrap_or(false),
-                            Some(_) => false,
-                        };
-                        let st = if live_ok && copy_ok && baseline_ok {
-                            SealHealthState::Verified
-                        } else {
-                            SealHealthState::Mismatch
-                        };
-                        (st, hash, op, ts)
-                    }
-                }
-            }
+    let mut summary = VirtualAgentCustodySummary {
+        va_home: va_home.to_path_buf(),
+        seal_state: SealHealthState::Corrupt,
+        seal_hash: None,
+        last_op: None,
+        sealed_at_ms: None,
+        agent_count: 0,
+        profile_count: 0,
+        binding_count: 0,
+        bindings: Vec::new(),
+        profiles: Vec::new(),
+    };
+    let live = match read_regular(&va_home.join("registry.json")) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            summary.seal_state = SealHealthState::NotInitialized;
+            return summary;
         }
+        Err(_) => return summary,
     };
-
-    let Some(doc) = std::fs::read_to_string(&reg_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<awp::RegistryDocument>(&raw).ok())
-    else {
-        seal_state = SealHealthState::Corrupt;
-        seal_hash = None;
-        last_op = None;
-        sealed_at_ms = None;
-        return VirtualAgentCustodySummary {
-            va_home: va_home.to_path_buf(),
-            seal_state,
-            seal_hash,
-            last_op,
-            sealed_at_ms,
-            agent_count: 0,
-            profile_count: 0,
-            binding_count: 0,
-            bindings: Vec::new(),
-            profiles: Vec::new(),
-        };
+    let Ok(doc) = serde_json::from_slice::<awp::RegistryDocument>(&live) else {
+        return summary;
     };
-
     let bindings = doc
         .bindings
         .iter()
@@ -316,18 +209,52 @@ pub fn inspect_virtual_agent_custody(va_home: &Path) -> VirtualAgentCustodySumma
         })
         .collect();
 
-    VirtualAgentCustodySummary {
-        va_home: va_home.to_path_buf(),
-        seal_state,
-        seal_hash,
-        last_op,
-        sealed_at_ms,
-        agent_count: doc.agents.len(),
-        profile_count: doc.profiles.len(),
-        binding_count: doc.bindings.len(),
-        bindings,
-        profiles,
-    }
+    summary.agent_count = doc.agents.len();
+    summary.profile_count = doc.profiles.len();
+    summary.binding_count = doc.bindings.len();
+    summary.bindings = bindings;
+    summary.profiles = profiles;
+
+    let raw = match read_regular(&va_home.join("registry.seal.json")) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            summary.seal_state = SealHealthState::Unsealed;
+            return summary;
+        }
+        Err(_) => return summary,
+    };
+    let Ok(meta) = serde_json::from_slice::<Value>(&raw) else {
+        return summary;
+    };
+    let Some(hash) = meta
+        .get("hash")
+        .and_then(Value::as_str)
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return summary;
+    };
+    summary.seal_hash = Some(hash.to_owned());
+    summary.last_op = meta.get("op").and_then(Value::as_str).map(str::to_owned);
+    summary.sealed_at_ms = meta.get("ts_ms").and_then(Value::as_u64);
+    let Ok(copy) = read_regular(&va_home.join("registry.sealed.json")) else {
+        return summary;
+    };
+    let Ok(baseline) = read_regular(&va_home.join("baseline.json")) else {
+        return summary;
+    };
+    let baseline_ok = match meta.get("baseline_hash") {
+        None => true,
+        Some(Value::Null) => baseline.is_none(),
+        Some(Value::String(want)) => baseline.is_some_and(|b| &fnv1a_64_hex(&b) == want),
+        Some(_) => return summary,
+    };
+    summary.seal_state =
+        if baseline_ok && copy.as_deref() == Some(&live) && fnv1a_64_hex(&live) == hash {
+            SealHealthState::Verified
+        } else {
+            SealHealthState::Mismatch
+        };
+    summary
 }
 
 /// Apply **full real user environment inheritance** (`EnvPolicy::Inherit`) onto an
@@ -599,6 +526,23 @@ pub struct RunnerLaunchOptions {
     pub downstream_permission: Option<Arc<dyn a4aa::PermissionHandler>>,
 }
 
+impl RunnerLaunchOptions {
+    /// Apply the lease last for both command and Agent launches.
+    pub fn for_slot(&self, slot: &OverlaySlotLease) -> Self {
+        let mut opts = self.clone();
+        opts.build_cache_dir = None;
+        opts.env_overrides.extend(slot.build_env_overrides(false));
+        opts
+    }
+
+    fn effective_env(&self) -> BTreeMap<String, String> {
+        crate::layerfs::build_env_overrides(
+            self.env_overrides.clone(),
+            self.build_cache_dir.as_deref(),
+        )
+    }
+}
+
 /// Unified `core-runner` facade combining `Virtual-Agent`, `LayerFS` workspaces,
 /// mandatory real user environment inheritance, and 4-layer `orditela-defense`.
 pub struct CoreRunner {
@@ -707,15 +651,10 @@ impl CoreRunner {
             .envs(std::env::vars_os().filter(|(k, _)| !stripped(k)))
             .envs(
                 options
-                    .env_overrides
-                    .iter()
+                    .effective_env()
+                    .into_iter()
                     .filter(|(k, _)| !stripped(k.as_ref())),
             );
-        if let Some(dir) = &options.build_cache_dir
-            && !stripped("CARGO_TARGET_DIR".as_ref())
-        {
-            cmd.env("CARGO_TARGET_DIR", dir);
-        }
         let target = self.orditela_home.join("defense-shims");
         if let Some(shims) = self
             .shim_dir()
@@ -742,10 +681,7 @@ impl CoreRunner {
         args: &[String],
         options: &RunnerLaunchOptions,
     ) -> Result<std::process::Output, RunnerError> {
-        let mut opts = options.clone();
-        opts.build_cache_dir = None;
-        opts.env_overrides.extend(slot.build_env_overrides(false));
-        self.execute_command(program, args, slot.work_dir(), &opts)
+        self.execute_command(program, args, slot.work_dir(), &options.for_slot(slot))
     }
     fn store(&self) -> Result<LayerStore, RunnerError> {
         Ok(LayerStore::open(&self.orditela_home)?)
@@ -866,16 +802,10 @@ impl CoreRunner {
         profile.windows.clear();
 
         let mut spec = candidate.agent.spec().clone();
-        let mut overrides = options.env_overrides.clone();
-        if let Some(cache_dir) = &options.build_cache_dir {
-            overrides
-                .entry("CARGO_TARGET_DIR".to_owned())
-                .or_insert_with(|| cache_dir.to_string_lossy().into_owned());
-        }
         apply_real_user_env_inheritance(
             &mut spec,
             &options.stripped_env_keys,
-            &overrides,
+            &options.effective_env(),
             self.shim_dir.as_deref(),
         );
 

@@ -151,7 +151,7 @@ overwrite a newer revision. `demo NEW-DIR` keeps the demo databases for later
 can prove no call was dispatched. `recover` reports unresolved receipt lookup
 as `in_doubt` and exits unsuccessfully without resubmitting.
 
-## Native execution and LayerFS in 0.2.0
+## Native execution and LayerFS in 0.2.1
 
 `CoreRunner` and `LocalKernel` launch local commands directly, inheriting the
 user's environment by default. The command defense runs before spawn. Optional
@@ -167,14 +167,23 @@ and absolute paths. For untrusted remote workers explicitly select
 
 Each canonical workspace gets two independently locked slots by default.
 Their paths stay stable under `slots/<workspace_key>/slot-<index>/workspace`.
-Each has a private Cargo target and temporary directory. Reacquisition syncs
-the source delta and restores file modification times. Host dependency links
+Slot Cargo targets and temporary directories override caller values. Use
+`RunnerLaunchOptions::for_slot` to apply the same settings to Agent launches.
+Reacquisition syncs the source delta and restores file modification times.
+Host dependency links
 require explicit opt-in and a write set excluding the dependencies and their
 manifests. Only use these links with tools that treat dependencies as read-only.
 
 LayerFS stores directory Merkle trees in `layers/index.sqlite` and streams
 BLAKE3 blobs to `layers/cas` or a shared pool via `open_with_cas_root`.
-Opening an older index resets its LayerFS tables without deleting blob files.
+Opening a flat v1 index (including an unstamped 0.1.1 index) verifies the
+original SHA-256 files, rebuilds BLAKE3 trees and migrates commit IDs, parents
+and branch heads in a single SQLite transaction. Keep the original private
+CAS available during upgrade. Old workspace records remain in `workspaces`
+for inspection. They do not acquire slot locks. Each migrated commit gets a
+`v1:<commit_id>` lease. A failed migration rolls the index back and may leave
+unreferenced new blobs. Unknown schemas and newer versions are rejected.
+
 Promotion merges base, live and candidate trees. Independent edits to the
 same UTF-8 file need two unchanged lines between hunks. A supplied verifier
 runs on that merge in the slot. Conflicts and failed checks return a receipt
@@ -183,9 +192,15 @@ an operation ID for three-way undo that preserves unrelated later edits.
 
 The build cache sweep skips locked targets. Its default budget is 6 GiB.
 CAS collection uses a seven-day window and a 2 GiB budget by default.
-Pin history needed for undo with CAS leases or branch heads. Coordinate
-leases with other pool users before sweeping shared storage. Pre-existing
-external blobs are excluded from collection by this index.
+Pin history needed for undo with CAS leases or branch heads. Only the private
+pool opened by `LayerStore::open` supports physical collection. With
+`open_with_cas_root`, LayerFS only clears its own unpinned registrations.
+The pool owner manages file removal, including blobs created by LayerFS.
+
+Live Agent replies carry the handoff token, a summary and readback lines keyed
+by sourceRef ID. Optional start-phase edits use `edit {source, replace, with}`.
+Use `agent::recover_receipt` with the original authorized work view to decode a
+recorded legacy reply. Recovery performs no writes.
 
 ## Compile-time SDK profiles and binary-immutable defense
 

@@ -39,6 +39,43 @@ pub fn query(
     Ok(json!({"path":path,"sha256":hash,"content":text}))
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ReceiptSource {
+    Live,
+    Recovery,
+}
+
+/// Decode a previously recorded answer against its original authorized work view.
+/// This never launches an Agent, applies edits or changes the work ledger.
+pub fn recover_receipt(
+    work: &Value,
+    action_id: &str,
+    workspace: &Path,
+    session: &str,
+    model: &str,
+    answer: &str,
+) -> Result<Value, RecoveryError> {
+    let turn = Turn::new(work, action_id, workspace).map_err(RecoveryError::InvalidWork)?;
+    if !identifier(session)
+        || turn.resume.as_deref().is_some_and(|s| s != session)
+        || turn.binding["model"] != model
+    {
+        return Err(RecoveryError::BindingMismatch);
+    }
+    turn.decode_receipt(session, model, answer, ReceiptSource::Recovery)
+        .map_err(RecoveryError::InvalidReceipt)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecoveryError {
+    #[error("invalid work view: {0}")]
+    InvalidWork(String),
+    #[error("receipt session or model does not match the task")]
+    BindingMismatch,
+    #[error("invalid recorded receipt: {0}")]
+    InvalidReceipt(String),
+}
+
 pub(super) struct Turn {
     pub binding: Value,
     pub resume: Option<String>,
@@ -197,7 +234,7 @@ impl Turn {
         let context = json!({
             "handoff": handoff_ref,
             "phase": phase,
-            "confirm": confirm,
+            "task": confirm,
             "otherActions": facts,
             "sourceRefs": source_refs,
             "sources": sources,
@@ -211,11 +248,11 @@ impl Turn {
                 "For ack, only review and summarize the handoff, prior results and remaining step. ",
                 "For start, perform that remaining step. Return only one JSON object with keys: ",
                 "handoff (the exact handoff token string), text (nonempty shareable summary), ",
-                "readback (object keyed by every sourceRef id such as \"1\" or source path; for each ",
+                "readback (object keyed by every sourceRef id such as \"1\"; for each ",
                 "existing nonempty file give one verbatim nonblank line without its newline, empty string ",
-                "for whitespace-only, null for absent). On start only, if editing add either ",
-                "edit: {{source, replace, with}} (unique exact match against the tracked source) or ",
-                "proposal: {{path, baseSha256, content}} (legacy full-file form).\n{}"
+                "for whitespace-only, null for absent). On start only, if editing add ",
+                "edit: {{source, replace, with}}. Use the sourceRef id for source and a unique ",
+                "exact match for replace. For an absent or empty file replace the empty string.\n{}"
             ),
             context
         );
@@ -231,7 +268,25 @@ impl Turn {
     }
 
     pub fn receipt(&self, session: &str, model: &str, answer: &str) -> Result<Value, String> {
+        self.decode_receipt(session, model, answer, ReceiptSource::Live)
+    }
+
+    fn decode_receipt(
+        &self,
+        session: &str,
+        model: &str,
+        answer: &str,
+        origin: ReceiptSource,
+    ) -> Result<Value, String> {
         let response: Value = extract_json_object(answer)?;
+        if origin == ReceiptSource::Live
+            && response.as_object().is_none_or(|obj| {
+                obj.keys()
+                    .any(|k| !matches!(k.as_str(), "handoff" | "text" | "readback" | "edit"))
+            })
+        {
+            return Err("invalid_receipt_fields".into());
+        }
         let phase = if self.resume.is_none() {
             "ack"
         } else {
@@ -240,7 +295,9 @@ impl Turn {
         let confirmed = if let Some(handoff) = response.get("handoff") {
             handoff.as_str() == Some(self.handoff_ref.as_str())
         } else {
-            response["confirm"] == self.confirm && response["phase"] == phase
+            origin == ReceiptSource::Recovery
+                && response["confirm"] == self.confirm
+                && response["phase"] == phase
         };
         if !confirmed {
             return Err("handoff_not_confirmed".into());
@@ -250,11 +307,12 @@ impl Turn {
             return Err("incomplete_readback".into());
         }
         for (ref_id, path) in &self.source_refs {
-            let source = &self.sources[path];
-            let value = reads
-                .get(path)
-                .or_else(|| reads.get(ref_id))
-                .ok_or("missing_readback")?;
+            let source = self.sources.get(path).ok_or("missing_source")?;
+            let value = match origin {
+                ReceiptSource::Live => reads.get(ref_id),
+                ReceiptSource::Recovery => reads.get(path).or_else(|| reads.get(ref_id)),
+            }
+            .ok_or("missing_readback")?;
             let verified = match source {
                 None => value.is_null(),
                 Some(text) if text.trim().is_empty() => value == "",
@@ -280,17 +338,24 @@ impl Turn {
                 return Err("invalid_proposal_binding".into());
             }
             let edit = response.get("edit").ok_or("invalid_edit")?;
-            let path = self.resolve_edit_source(edit)?;
-            let base = self
+            if origin == ReceiptSource::Live
+                && edit
+                    .as_object()
+                    .is_none_or(|obj| obj.len() != 3 || obj.contains_key("path"))
+            {
+                return Err("invalid_edit".into());
+            }
+            let path = self.resolve_edit_source(edit, origin)?;
+            let original = self
                 .sources
                 .get(&path)
                 .ok_or("proposal_out_of_scope")?
-                .as_deref()
-                .ok_or("source_missing_for_edit")?;
+                .as_deref();
+            let base = original.unwrap_or_default();
             let replace = edit
                 .get("replace")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() || base.is_empty())
                 .ok_or("invalid_edit_replace")?;
             let with = edit
                 .get("with")
@@ -308,9 +373,9 @@ impl Turn {
             if content.contains('\0') {
                 return Err("invalid_proposal_text".into());
             }
-            let expected = json!(sha256(base.as_bytes()));
+            let expected = json!(original.map(|text| sha256(text.as_bytes())));
             receipt["proposal"] = json!({"path":path,"baseSha256":expected,"content":content});
-        } else if has_proposal {
+        } else if origin == ReceiptSource::Recovery && has_proposal {
             let proposal = response.get("proposal").ok_or("invalid_proposal_binding")?;
             let path = required(proposal, "path")?;
             let base = self.sources.get(path).ok_or("proposal_out_of_scope")?;
@@ -327,7 +392,7 @@ impl Turn {
         Ok(receipt)
     }
 
-    fn resolve_edit_source(&self, edit: &Value) -> Result<String, String> {
+    fn resolve_edit_source(&self, edit: &Value, origin: ReceiptSource) -> Result<String, String> {
         if let Some(src) = edit.get("source") {
             if let Some(idx) = src.as_u64() {
                 let key = idx.to_string();
@@ -341,13 +406,15 @@ impl Turn {
                 if let Some(path) = self.source_refs.get(s) {
                     return Ok(path.clone());
                 }
-                if self.sources.contains_key(s) {
+                if origin == ReceiptSource::Recovery && self.sources.contains_key(s) {
                     return Ok(s.to_owned());
                 }
                 return Err("proposal_out_of_scope".into());
             }
         }
-        if let Some(path) = edit.get("path").and_then(Value::as_str) {
+        if origin == ReceiptSource::Recovery
+            && let Some(path) = edit.get("path").and_then(Value::as_str)
+        {
             if self.sources.contains_key(path) {
                 return Ok(path.to_owned());
             }
@@ -473,7 +540,18 @@ mod tests {
             "readback": { "note.md": "dup" }
         })
         .to_string();
-        assert!(ack_turn.receipt("sess_1", "default", &legacy_ack).is_ok());
+        assert!(ack_turn.receipt("sess_1", "default", &legacy_ack).is_err());
+        assert!(
+            recover_receipt(
+                &work_dup,
+                "edit",
+                dir.path(),
+                "sess_1",
+                "default",
+                &legacy_ack
+            )
+            .is_ok()
+        );
 
         // Edit not allowed on ack phase.
         let ack_edit = json!({
@@ -488,6 +566,57 @@ mod tests {
                 .receipt("sess_1", "default", &ack_edit)
                 .unwrap_err(),
             "invalid_proposal_binding"
+        );
+    }
+
+    #[test]
+    fn new_turns_never_accept_legacy_receipt_fields_or_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, hash) = sample_work(dir.path(), "acknowledged");
+        let turn = Turn::new(&work, "edit", dir.path()).unwrap();
+        for legacy in ["proposal", "baseSha256", "or source path", "\"confirm\""] {
+            assert!(!turn.prompt.contains(legacy));
+        }
+        let mut reply = json!({"handoff":turn.handoff_ref,"text":"done","readback":{"1":"alpha line"},
+            "proposal":{"path":"note.md","baseSha256":hash,"content":"new"}});
+        assert!(
+            turn.receipt("sess_1", "default", &reply.to_string())
+                .is_err()
+        );
+        assert_eq!(
+            recover_receipt(
+                &work,
+                "edit",
+                dir.path(),
+                "sess_1",
+                "default",
+                &reply.to_string()
+            )
+            .unwrap()["proposal"]["content"],
+            "new"
+        );
+        assert!(
+            recover_receipt(
+                &work,
+                "edit",
+                dir.path(),
+                "other",
+                "default",
+                &reply.to_string()
+            )
+            .is_err()
+        );
+        reply.as_object_mut().unwrap().remove("proposal");
+        reply["edit"] = json!({"source":"note.md","replace":"alpha","with":"beta"});
+        assert!(
+            turn.receipt("sess_1", "default", &reply.to_string())
+                .is_err()
+        );
+        reply["edit"]["source"] = json!("1");
+        reply["readback"] = json!({"note.md":"alpha line"});
+        assert!(
+            turn.receipt("sess_1", "default", &reply.to_string())
+                .is_err()
         );
     }
 

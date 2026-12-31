@@ -216,6 +216,10 @@ fn overlay_slot_isolates_live_workspace_writes() {
             "test -d \"$TMPDIR\" && test -d \"$CARGO_TARGET_DIR\" && echo mutated > README.txt && cat README.txt",
         ],
     );
+    spec.env_policy = EnvPolicy::InheritWithOverrides(BTreeMap::from([
+        ("CARGO_TARGET_DIR".into(), "missing-target".into()),
+        ("TMPDIR".into(), "missing-tmp".into()),
+    ]));
     spec.write_boundary = WriteBoundary::OverlaySlot {
         workspace_root: ws.path().to_path_buf(),
     };

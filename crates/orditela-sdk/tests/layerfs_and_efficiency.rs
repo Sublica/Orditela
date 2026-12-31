@@ -384,7 +384,7 @@ fn one_megabyte_stdout_stream_uses_batched_compact_log_under_thirty_writes() {
 }
 
 #[test]
-fn shared_blake3_pool_schema_reset_and_directory_reuse() {
+fn shared_blake3_pool_schema_upgrade_and_directory_reuse() {
     let home = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
     let blobs = tempfile::tempdir().unwrap();
@@ -458,14 +458,19 @@ fn shared_blake3_pool_schema_reset_and_directory_reuse() {
         digest
     );
     assert_eq!(store.cas_object_count().unwrap(), 2);
-    assert_eq!(
-        store
-            .gc_cas_generational(Duration::ZERO, 0)
-            .unwrap()
-            .removed_blobs,
-        1
-    );
+    let changed = hash_bytes_blake3(b"changed");
+    let stats = store.gc_cas_generational(Duration::ZERO, 0).unwrap();
+    assert_eq!(stats.removed_blobs, 0);
+    assert_eq!(stats.protected_blobs, 2);
+    assert_eq!(stats.bytes_before, stats.bytes_after);
+    assert_eq!(store.read_blob(&changed).unwrap(), b"changed");
     assert!(store.has_blob(&digest));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM shared_objects", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
